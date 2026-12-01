@@ -59,17 +59,20 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.IPackageManager;
 import android.content.pm.PackageManager;
+import android.content.pm.PackageManagerInternal;
 import android.content.pm.ParceledListSlice;
 import android.content.pm.UserInfo;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
+import android.os.Binder;
 import android.os.Environment;
 import android.os.IBinder;
 import android.os.Process;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.os.UserHandle;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.ArraySet;
 import android.util.IntArray;
@@ -121,6 +124,9 @@ class RecentTasks {
     private static final String TAG = TAG_WITH_CLASS_NAME ? "RecentTasks" : TAG_ATM;
     private static final String TAG_RECENTS = TAG + POSTFIX_RECENTS;
     private static final String TAG_TASKS = TAG + POSTFIX_TASKS;
+
+    private static final String BB10_LAUNCHER_PACKAGE = "org.p26.bb10launcher";
+    private static final String BB10_UI_ENABLED_KEY = "bb10_ui_enabled";
 
     private static final int DEFAULT_INITIAL_CAPACITY = 5;
 
@@ -445,10 +451,61 @@ class RecentTasks {
     }
 
     /**
-     * @return whether the current caller has the same uid as the recents component.
+     * @return whether the current caller has the same uid as the recents component (or
+     *         {@code org.p26.bb10launcher} while BB10 UI Mode is active).
      */
     boolean isCallerRecents(int callingUid) {
-        return isSameApp(callingUid, mRecentsUid);
+        if (isSameApp(callingUid, mRecentsUid)) {
+            return true;
+        }
+        if (!UserHandle.isApp(callingUid)) {
+            return false;
+        }
+        final PackageManagerInternal pmInternal = mService.getPackageManagerInternalLocked();
+        if (pmInternal == null) {
+            return false;
+        }
+        final int userId = UserHandle.getUserId(callingUid);
+        final int bb10Uid = pmInternal.getPackageUid(BB10_LAUNCHER_PACKAGE, 0, userId);
+        if (bb10Uid < 0 || !isSameApp(callingUid, bb10Uid)) {
+            return false;
+        }
+        return isBB10ModeActiveForUser(userId);
+    }
+
+    /**
+     * @return whether BB10 UI Mode is active for {@code userId}. Honors explicit
+     *         {@code Settings.Secure} {@code bb10_ui_enabled} (`1` = active, `0` = native mode),
+     *         falling back to checking whether {@code org.p26.bb10launcher} is the current default
+     *         home activity when the setting has not been persisted yet.
+     */
+    private boolean isBB10ModeActiveForUser(int userId) {
+        final long origId = Binder.clearCallingIdentity();
+        try {
+            if (mService.mContext != null && mService.mContext.getContentResolver() != null) {
+                final int modeSetting = Settings.Secure.getIntForUser(
+                        mService.mContext.getContentResolver(),
+                        BB10_UI_ENABLED_KEY, -1, userId);
+                if (modeSetting == 1) {
+                    return true;
+                }
+                if (modeSetting == 0) {
+                    return false;
+                }
+            }
+            final PackageManagerInternal pmInternal = mService.getPackageManagerInternalLocked();
+            if (pmInternal != null) {
+                final ComponentName defaultHomeActivity =
+                        pmInternal.getDefaultHomeActivity(userId);
+                return defaultHomeActivity != null
+                        && BB10_LAUNCHER_PACKAGE.equals(defaultHomeActivity.getPackageName());
+            }
+        } catch (Exception e) {
+            Slog.w(TAG, "Failed to evaluate BB10 UI mode for user " + userId, e);
+        } finally {
+            Binder.restoreCallingIdentity(origId);
+        }
+        return false;
     }
 
     /**
@@ -478,6 +535,13 @@ class RecentTasks {
      * @return whether the home app is also the active handler of recent tasks.
      */
     boolean isRecentsComponentHomeActivity() {
+        final int currentUser = mService.mRootWindowContainer != null
+                ? mService.mRootWindowContainer.mCurrentUser
+                : (mService.mContext != null ? mService.mContext.getUserId()
+                        : UserHandle.USER_SYSTEM);
+        if (isBB10ModeActiveForUser(currentUser)) {
+            return true;
+        }
         if (mIsHomeRecents == OptPropFactory.VALUE_TRUE) {
             return true;
         }
@@ -485,7 +549,7 @@ class RecentTasks {
             return false;
         }
         final ComponentName defaultHomeActivity = mService.getPackageManagerInternalLocked()
-                .getDefaultHomeActivity(mService.mRootWindowContainer.mCurrentUser);
+                .getDefaultHomeActivity(currentUser);
         final boolean isHomeRecents = defaultHomeActivity != null && mRecentsComponent != null
                 && defaultHomeActivity.getPackageName().equals(mRecentsComponent.getPackageName());
         mIsHomeRecents = isHomeRecents ? OptPropFactory.VALUE_TRUE : OptPropFactory.VALUE_FALSE;
