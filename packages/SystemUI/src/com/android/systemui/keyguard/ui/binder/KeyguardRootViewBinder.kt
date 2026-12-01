@@ -36,8 +36,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.app.tracing.coroutines.launchTraced as launch
 import com.android.keyguard.AuthInteractionProperties
+import com.android.systemui.Dependency
 import com.android.systemui.Flags
 import com.android.systemui.Flags.msdlFeedback
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.common.ui.ConfigurationState
 import com.android.systemui.common.ui.view.onApplyWindowInsets
 import com.android.systemui.common.ui.view.onLayoutChanged
@@ -58,6 +60,7 @@ import com.android.systemui.log.core.Logger
 import com.android.systemui.log.dagger.KeyguardBlueprintLog
 import com.android.systemui.plugins.FalsingManager
 import com.android.systemui.plugins.keyguard.ui.clocks.ClockViewIds
+import com.android.systemui.plugins.statusbar.StatusBarStateController
 import com.android.systemui.res.R
 import com.android.systemui.scene.shared.flag.SceneContainerFlag
 import com.android.systemui.shade.domain.interactor.ShadeInteractor
@@ -75,6 +78,7 @@ import com.google.android.msdl.domain.MSDLPlayer
 import kotlin.math.min
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -100,9 +104,40 @@ object KeyguardRootViewBinder {
     ): DisposableHandle {
         val disposables = DisposableHandles()
         val childViews = mutableMapOf<Int, View>()
+        val statusBarStateController =
+            runCatching { Dependency.get(StatusBarStateController::class.java) }.getOrNull()
+        var latestViewModelAlpha = 1f
+        var latestFullyExpanded = false
+        var isBB10Enabled = BB10UiModeRepository.getInstanceOrNull()?.isEnabledNow == true
+        var isDozingNow =
+            statusBarStateController?.isDozing == true ||
+                (statusBarStateController?.dozeAmount ?: 0f) > 0.01f
+
+        fun shouldHideForBB10(): Boolean = isBB10Enabled && !isDozingNow
+
+        fun applyRootViewState() {
+            if (shouldHideForBB10()) {
+                view.alpha = 0f
+                childViews[burnInLayerId]?.alpha = 0f
+                childViews[sliceViewId]?.alpha = 0f
+                childViews[R.id.keyguard_settings_button]?.visibility = GONE
+                view.importantForAccessibility =
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                view.visibility = INVISIBLE
+            } else {
+                view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                view.alpha = latestViewModelAlpha
+                childViews[burnInLayerId]?.alpha = latestViewModelAlpha
+                childViews[sliceViewId]?.alpha = latestViewModelAlpha
+                view.visibility = if (latestFullyExpanded) INVISIBLE else VISIBLE
+            }
+        }
 
         disposables +=
             view.onTouchListener { _, event ->
+                if (shouldHideForBB10()) {
+                    return@onTouchListener false
+                }
                 var consumed = false
                 if (falsingManager?.isFalseTap(FalsingManager.LOW_PENALTY) == false) {
                     // signifies a primary button click down has reached keyguardrootview
@@ -130,7 +165,10 @@ object KeyguardRootViewBinder {
             }
 
         val burnInParams = MutableStateFlow(BurnInParameters())
-        val viewState = ViewStateAccessor(alpha = { view.alpha })
+        val viewState =
+            ViewStateAccessor(
+                alpha = { if (shouldHideForBB10()) latestViewModelAlpha else view.alpha }
+            )
 
         disposables +=
             view.repeatWhenAttached(mainImmediateDispatcher) {
@@ -188,17 +226,17 @@ object KeyguardRootViewBinder {
 
                     launch("$TAG#alpha") {
                         viewModel.alpha(viewState).collect { alpha ->
-                            view.alpha = alpha
-                            childViews[burnInLayerId]?.alpha = alpha
-                            childViews[sliceViewId]?.alpha = alpha
+                            latestViewModelAlpha = alpha
+                            applyRootViewState()
                         }
                     }
 
                     launch("$TAG#nonAuthUIAlpha") {
                         viewModel.nonAuthUIAlpha.collect { alpha ->
+                            val effectiveAlpha = if (shouldHideForBB10()) 0f else alpha
                             for (childView in childViews) {
                                 if (!authUiIds.contains(childView.key)) {
-                                    childView.value.alpha = alpha
+                                    childView.value.alpha = effectiveAlpha
                                 }
                             }
                         }
@@ -238,6 +276,7 @@ object KeyguardRootViewBinder {
                                 }
 
                                 state.isToOrFrom(KeyguardState.GLANCEABLE_HUB) -> {
+                                    val targetPx = if (isBB10Enabled) 0f else px
                                     for ((key, childView) in childViews.entries) {
                                         when (key) {
                                             indicationArea,
@@ -247,7 +286,7 @@ object KeyguardRootViewBinder {
                                                 // Do not move these views
                                             }
 
-                                            else -> childView.translationX = px
+                                            else -> childView.translationX = targetPx
                                         }
                                     }
                                 }
@@ -268,8 +307,9 @@ object KeyguardRootViewBinder {
 
                     launch {
                         viewModel.burnInLayerVisibility.collect { visibility ->
-                            childViews[burnInLayerId]?.visibility = visibility
-                            childViews[sliceViewId]?.visibility = visibility
+                            val effectiveVis = if (shouldHideForBB10()) INVISIBLE else visibility
+                            childViews[burnInLayerId]?.visibility = effectiveVis
+                            childViews[sliceViewId]?.visibility = effectiveVis
                         }
                     }
 
@@ -329,12 +369,52 @@ object KeyguardRootViewBinder {
 
                     launch {
                         shadeInteractor.isAnyFullyExpanded.collect { isFullyAnyExpanded ->
-                            view.visibility =
-                                if (isFullyAnyExpanded) {
-                                    INVISIBLE
-                                } else {
-                                    VISIBLE
+                            latestFullyExpanded = isFullyAnyExpanded
+                            applyRootViewState()
+                        }
+                    }
+
+                    launch("$TAG#bb10UiMode") {
+                        val repo = BB10UiModeRepository.getInstanceOrNull()
+                        isBB10Enabled = repo?.isEnabledNow == true
+                        isDozingNow =
+                            statusBarStateController?.isDozing == true ||
+                                (statusBarStateController?.dozeAmount ?: 0f) > 0.01f
+                        applyRootViewState()
+
+                        val bb10Listener =
+                            BB10UiModeRepository.Listener { enabled ->
+                                isBB10Enabled = enabled
+                                applyRootViewState()
+                            }
+                        val sbStateListener =
+                            object : StatusBarStateController.StateListener {
+                                override fun onDozingChanged(isDozing: Boolean) {
+                                    val dozing =
+                                        isDozing ||
+                                            (statusBarStateController?.dozeAmount ?: 0f) > 0.01f
+                                    if (isDozingNow != dozing) {
+                                        isDozingNow = dozing
+                                        applyRootViewState()
+                                    }
                                 }
+
+                                override fun onDozeAmountChanged(linear: Float, eased: Float) {
+                                    val dozing =
+                                        statusBarStateController?.isDozing == true || linear > 0.01f
+                                    if (isDozingNow != dozing) {
+                                        isDozingNow = dozing
+                                        applyRootViewState()
+                                    }
+                                }
+                            }
+                        repo?.addListener(bb10Listener)
+                        statusBarStateController?.addCallback(sbStateListener)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            repo?.removeListener(bb10Listener)
+                            statusBarStateController?.removeCallback(sbStateListener)
                         }
                     }
 
@@ -363,6 +443,10 @@ object KeyguardRootViewBinder {
 
         // Ensure the view reflects the final state after items are added.
         fun onViewAdded(id: Int, view: View) {
+            if (shouldHideForBB10() && id == R.id.keyguard_settings_button) {
+                view.visibility = GONE
+                return
+            }
             when (id) {
                 aodPromotedNotificationId ->
                     view.setAodPromotedNotifIsVisible(viewModel.isAodPromotedNotifVisible.value)
