@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Zinwa P26 Contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+    <string name="bb10_accessibility_nfc_on">NFC enabled</string>
+    <string name="bb10_accessibility_no_sim">No SIM card</string>
+    <string name="bb10_accessibility_wifi_standby">Wi-Fi enabled, not connected</string>
+    <string name="bb10_lockscreen_camera">Camera, press and hold or swipe to open</string>
+    <string name="bb10_lockscreen_media_previous">Previous track</string>
+    <string name="bb10_lockscreen_media_play">Play</string>
+    <string name="bb10_lockscreen_media_pause">Pause</string>
+    <string name="bb10_lockscreen_media_next">Next track</string>
+    <string name="bb10_lockscreen_cat_bell">Notifications</string>
+    <string name="bb10_lockscreen_cat_email">Email</string>
+    <string name="bb10_lockscreen_cat_sms">Text messages</string>
+    <string name="bb10_lockscreen_cat_chat">Instant messages</string>
+    <string name="bb10_lockscreen_cat_call">Missed calls</string>
+    <string name="bb10_lockscreen_tap_to_open">Tap to open</string>
+    <string name="bb10_instant_preview_reply_hint">Reply to <xliff:g id="sender" example="Alice">%1$s</xliff:g>…</string>
+    <string name="bb10_instant_preview_cd_reply">Reply</string>
+    <string name="bb10_instant_preview_cd_dismiss">Dismiss preview</string>
+    <string name="bb10_instant_preview_cd_send">Send reply</string>
+    <string name="bb10_instant_preview_cd_answer">Answer call</string>
+    <string name="bb10_instant_preview_cd_decline">Decline call</string>
+    <string name="bb10_instant_preview_copy_code">Copy <xliff:g id="code" example="482910">%1$s</xliff:g></string>
+    <string name="bb10_toast_code_copied">Verification code copied</string>
+    <string name="bb10_dialog_cd_close">Close dialog</string>
+    <string name="bb10_progress_toast_complete">Transfer complete</string>
+    <string name="bb10_progress_toast_cd_minimize">Minimize progress toast</string>
+    <string name="bb10_progress_toast_cd_expand">Expand progress toast</string>
+</resources>

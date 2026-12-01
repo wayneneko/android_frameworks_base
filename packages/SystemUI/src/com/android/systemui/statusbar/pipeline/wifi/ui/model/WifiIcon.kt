@@ -92,6 +92,39 @@ sealed interface WifiIcon : Diffable<WifiIcon> {
                 is WifiNetworkModel.Active -> model.toIcon(showHotspotInfo, context)
             }
 
+        /**
+         * BB10 OS 10.3 Wi-Fi icon mapping:
+         * - Connected (`Active`): 3 concentric upward arcs + bottom dot matching signal level.
+         * - Enabled & Unconnected (`Inactive` / `Unavailable` / `Invalid`): dim muted grey
+         *   (`alpha = 0.38`) 3-arc + dot icon instead of hiding.
+         */
+        fun fromModelBB10(model: WifiNetworkModel, context: Context): WifiIcon =
+            when (model) {
+                is WifiNetworkModel.CarrierMerged -> Hidden
+                is WifiNetworkModel.Active -> {
+                    val level = model.level.coerceIn(0, WIFI_CONNECTION_STRENGTH.lastIndex)
+                    val levelDesc = context.getString(WIFI_CONNECTION_STRENGTH[level])
+                    val resId =
+                        when (level) {
+                            0 -> R.drawable.stat_sys_bb10_wifi_0
+                            1 -> R.drawable.stat_sys_bb10_wifi_1
+                            2 -> R.drawable.stat_sys_bb10_wifi_2
+                            else -> R.drawable.stat_sys_bb10_wifi_3
+                        }
+                    Visible(res = resId, contentDescription = ContentDescription.Loaded(levelDesc))
+                }
+                is WifiNetworkModel.Inactive,
+                is WifiNetworkModel.Unavailable,
+                is WifiNetworkModel.Invalid ->
+                    Visible(
+                        res = R.drawable.stat_sys_bb10_wifi_inactive,
+                        contentDescription =
+                            ContentDescription.Loaded(
+                                context.getString(R.string.bb10_accessibility_wifi_standby)
+                            ),
+                    )
+            }
+
         private fun WifiNetworkModel.Active.toIcon(
             showHotspotInfo: Boolean,
             context: Context,

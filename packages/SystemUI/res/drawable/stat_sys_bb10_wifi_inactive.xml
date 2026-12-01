@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Zinwa P26 Contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="18dp"
+    android:height="15dp"
+    android:viewportWidth="24"
+    android:viewportHeight="20">
+    <!-- BB10 Wi-Fi ON & Unconnected: 3 concentric upward arcs + bottom vertex dot in dim muted grey -->
+    <path
+        android:pathData="M2.53,7.13 A13.4,13.4 0 0,1 21.47,7.13"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.38"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M5.49,10.09 A9.2,9.2 0 0,1 18.51,10.09"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.38"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M8.46,13.06 A5.0,5.0 0 0,1 15.54,13.06"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.38"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M12,14.95 a1.65,1.65 0 1,0 0,3.3 a1.65,1.65 0 1,0 0,-3.3 Z"
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.38" />
+</vector>

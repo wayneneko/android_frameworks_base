@@ -30,6 +30,18 @@
     android:accessibilityPaneTitle="@string/status_bar"
     >
 
+    <View
+        android:id="@+id/bb10_peek_row1_backdrop"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF000000"
+        android:alpha="0"
+        android:visibility="gone"
+        android:clickable="false"
+        android:focusable="false"
+        android:importantForAccessibility="no"
+        />
+
     <ImageView
         android:id="@+id/notification_lights_out"
         android:layout_width="@dimen/status_bar_icon_size_sp"
@@ -83,6 +95,33 @@
                     android:layout_width="match_parent"
                     android:layout_gravity="center_vertical|start"
                     android:clipChildren="false">
+                    <LinearLayout
+                        android:id="@+id/bb10_left_cluster"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:layout_gravity="center_vertical|start"
+                        android:gravity="center_vertical|start"
+                        android:orientation="horizontal"
+                        android:clipChildren="false"
+                        android:visibility="gone">
+
+                        <FrameLayout
+                            android:id="@+id/bb10_battery_slot"
+                            android:layout_width="wrap_content"
+                            android:layout_height="match_parent"
+                            android:layout_gravity="center_vertical"
+                            android:paddingEnd="4dp"
+                            android:clipChildren="false" />
+
+                        <com.android.systemui.statusbar.phone.StatusIconContainer
+                            android:id="@+id/bb10_left_status_icons"
+                            android:layout_width="wrap_content"
+                            android:layout_height="@dimen/status_bar_icon_container_height"
+                            android:layout_gravity="center_vertical"
+                            android:gravity="center_vertical|start"
+                            android:orientation="horizontal" />
+                    </LinearLayout>
+
                     <ViewStub
                         android:id="@+id/operator_name_stub"
                         android:layout_width="wrap_content"

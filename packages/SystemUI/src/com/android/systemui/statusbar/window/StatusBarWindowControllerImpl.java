@@ -44,6 +44,7 @@ import android.view.InsetsFrameProvider;
 import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 
@@ -95,6 +96,24 @@ public class StatusBarWindowControllerImpl implements StatusBarWindowController 
     private WindowManager.LayoutParams mLp;
     private final WindowManager.LayoutParams mLpChanged;
     private final Binder mInsetsSourceOwner = new Binder();
+    private boolean mBB10InternalInsetsRegistered = false;
+
+    private final ViewTreeObserver.OnComputeInternalInsetsListener mBB10InternalInsetsListener =
+            this::onComputeBB10InternalInsets;
+
+    private boolean shouldRegisterBB10InternalInsets() {
+        return mCurrentState.mBB10PeekDateExpanded && !mCurrentState.mIsLaunchAnimationRunning;
+    }
+
+    private void onComputeBB10InternalInsets(ViewTreeObserver.InternalInsetsInfo inoutInfo) {
+        if (!shouldRegisterBB10InternalInsets() || mStatusBarWindowView == null) {
+            return;
+        }
+        inoutInfo.setTouchableInsets(
+                ViewTreeObserver.InternalInsetsInfo.TOUCHABLE_INSETS_REGION);
+        inoutInfo.touchableRegion.set(
+                0, 0, mStatusBarWindowView.getWidth(), mBarHeight);
+    }
 
     private final ConfigurationController.ConfigurationListener mConfigurationListener =
             new ConfigurationController.ConfigurationListener() {
@@ -191,11 +210,13 @@ public class StatusBarWindowControllerImpl implements StatusBarWindowController 
         mContentInsetsProvider.addCallback(this::calculateStatusBarLocationsForAllRotations);
         calculateStatusBarLocationsForAllRotations();
         mIsAttached = true;
+        updateBB10InternalInsetsListener(shouldRegisterBB10InternalInsets());
         apply(mCurrentState);
     }
 
     @Override
     public void stop() {
+        updateBB10InternalInsetsListener(false);
         try {
             mWindowManager.removeView(mStatusBarWindowView);
             mMultiDisplayLogger.logStatusBarWindowRemoved(mDisplayId);
@@ -344,6 +365,57 @@ public class StatusBarWindowControllerImpl implements StatusBarWindowController 
         apply(mCurrentState);
     }
 
+    @Override
+    public void setBB10ShadeStatusBarVisible(boolean visible) {
+        if (mCurrentState.mBB10ShadeStatusBarVisible == visible) {
+            return;
+        }
+        mCurrentState.mBB10ShadeStatusBarVisible = visible;
+        apply(mCurrentState);
+    }
+
+    @Override
+    public void setBB10PeekStatusBarActive(boolean active) {
+        if (mCurrentState.mBB10PeekStatusBarActive == active) {
+            return;
+        }
+        mCurrentState.mBB10PeekStatusBarActive = active;
+        apply(mCurrentState);
+    }
+
+    @Override
+    public void setBB10PeekDateExpanded(boolean expanded) {
+        if (mCurrentState.mBB10PeekDateExpanded == expanded) {
+            return;
+        }
+        mCurrentState.mBB10PeekDateExpanded = expanded;
+        updateBB10InternalInsetsListener(shouldRegisterBB10InternalInsets());
+        apply(mCurrentState);
+    }
+
+    private void updateBB10InternalInsetsListener(boolean shouldRegister) {
+        if (mStatusBarWindowView == null) {
+            return;
+        }
+        ViewTreeObserver vto = mStatusBarWindowView.getViewTreeObserver();
+        if (!vto.isAlive()) {
+            return;
+        }
+        if (shouldRegister && !mBB10InternalInsetsRegistered) {
+            vto.addOnComputeInternalInsetsListener(mBB10InternalInsetsListener);
+            mBB10InternalInsetsRegistered = true;
+            if (mIsAttached) {
+                mStatusBarWindowView.requestLayout();
+            }
+        } else if (!shouldRegister && mBB10InternalInsetsRegistered) {
+            vto.removeOnComputeInternalInsetsListener(mBB10InternalInsetsListener);
+            mBB10InternalInsetsRegistered = false;
+            if (mIsAttached) {
+                mStatusBarWindowView.requestLayout();
+            }
+        }
+    }
+
     /**
      * Set whether a launch animation is currently running. If true, this will ensure that the
      * window matches its parent height so that the animation is not clipped by the normal status
@@ -364,16 +436,21 @@ public class StatusBarWindowControllerImpl implements StatusBarWindowController 
                 msg -> "LaunchAnimRunning set to " + msg.getBool1()
         );
         mCurrentState.mIsLaunchAnimationRunning = isLaunchAnimationRunning;
+        updateBB10InternalInsetsListener(shouldRegisterBB10InternalInsets());
         apply(mCurrentState);
     }
 
     private void applyHeight(State state) {
         mLpChanged.height =
-                state.mIsLaunchAnimationRunning ? ViewGroup.LayoutParams.MATCH_PARENT : mBarHeight;
+                state.mIsLaunchAnimationRunning
+                        ? ViewGroup.LayoutParams.MATCH_PARENT
+                        : (state.mBB10PeekDateExpanded ? mBarHeight * 2 : mBarHeight);
         for (int rot = Surface.ROTATION_0; rot <= Surface.ROTATION_270; rot++) {
             int height = SystemBarUtils.getStatusBarHeightForRotation(mContext, rot);
             mLpChanged.paramsForRotation[rot].height =
-                    state.mIsLaunchAnimationRunning ? ViewGroup.LayoutParams.MATCH_PARENT : height;
+                    state.mIsLaunchAnimationRunning
+                            ? ViewGroup.LayoutParams.MATCH_PARENT
+                            : (state.mBB10PeekDateExpanded ? height * 2 : height);
             // The status bar height could change at runtime if one display has a cutout while
             // another doesn't (like some foldables). It could also change when using debug cutouts.
             // So, we need to re-fetch the height and re-apply it to the insets each time to avoid
@@ -417,6 +494,9 @@ public class StatusBarWindowControllerImpl implements StatusBarWindowController 
         boolean mForceStatusBarVisible;
         boolean mIsLaunchAnimationRunning;
         boolean mOngoingProcessRequiresStatusBarVisible;
+        boolean mBB10ShadeStatusBarVisible;
+        boolean mBB10PeekStatusBarActive;
+        boolean mBB10PeekDateExpanded;
     }
 
     private void applyForceStatusBarVisibleFlag(State state) {
@@ -438,7 +518,10 @@ public class StatusBarWindowControllerImpl implements StatusBarWindowController 
         );
         if (state.mForceStatusBarVisible
                 || state.mIsLaunchAnimationRunning
-                || state.mOngoingProcessRequiresStatusBarVisible) {
+                || state.mOngoingProcessRequiresStatusBarVisible
+                || state.mBB10ShadeStatusBarVisible
+                || state.mBB10PeekStatusBarActive
+                || state.mBB10PeekDateExpanded) {
             mLpChanged.forciblyShownTypes |= WindowInsets.Type.statusBars();
         } else {
             mLpChanged.forciblyShownTypes &= ~WindowInsets.Type.statusBars();

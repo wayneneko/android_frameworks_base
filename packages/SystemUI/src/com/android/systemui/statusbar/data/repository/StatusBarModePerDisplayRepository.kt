@@ -26,10 +26,12 @@ import android.view.WindowInsetsController.APPEARANCE_LOW_PROFILE_BARS
 import android.view.WindowInsetsController.APPEARANCE_OPAQUE_STATUS_BARS
 import android.view.WindowInsetsController.APPEARANCE_SEMI_TRANSPARENT_STATUS_BARS
 import android.view.WindowInsetsController.Appearance
+import androidx.annotation.VisibleForTesting
 import com.android.internal.statusbar.LetterboxDetails
 import com.android.internal.view.AppearanceRegion
 import com.android.systemui.Dumpable
 import com.android.systemui.Flags
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.common.ui.domain.interactor.ConfigurationInteractor
 import com.android.systemui.dagger.qualifiers.Background
 import com.android.systemui.display.dagger.SystemUIDisplaySubcomponent
@@ -45,6 +47,7 @@ import com.android.systemui.statusbar.layout.BoundsPair
 import com.android.systemui.statusbar.layout.LetterboxAppearanceCalculator
 import com.android.systemui.statusbar.layout.StatusBarBoundsProvider
 import com.android.systemui.statusbar.phone.fragment.dagger.HomeStatusBarComponent
+import com.android.systemui.statusbar.policy.KeyguardStateController
 import com.android.systemui.util.kotlin.combine
 import com.android.wm.shell.desktopmode.api.DesktopMode
 import java.io.PrintWriter
@@ -126,17 +129,69 @@ interface StatusBarModePerDisplayRepository : StatusBarViewLifecycleListener {
 
 @PerDisplaySingleton
 class StatusBarModePerDisplayRepositoryImpl
-@Inject
-constructor(
-    @DisplayAware scope: CoroutineScope,
-    @DisplayAware thisDisplayId: Int,
+private constructor(
+    scope: CoroutineScope,
+    private val thisDisplayId: Int,
     private val commandQueue: CommandQueue,
     private val letterboxAppearanceCalculator: LetterboxAppearanceCalculator,
     private val dumpManager: DumpManager,
     private val desktopMode: Optional<DesktopMode>,
-    @Background private val bgExecutor: Executor,
-    @DisplayAware private val configurationInteractor: ConfigurationInteractor,
+    private val bgExecutor: Executor,
+    private val configurationInteractor: ConfigurationInteractor,
+    private val bb10UiModeRepository: BB10UiModeRepository?,
+    private val keyguardStateController: KeyguardStateController?,
+    private val hasBB10Dependencies: Boolean,
 ) : StatusBarModePerDisplayRepository, SystemUIDisplaySubcomponent.LifecycleListener, Dumpable {
+
+    @Inject
+    constructor(
+        @DisplayAware scope: CoroutineScope,
+        @DisplayAware thisDisplayId: Int,
+        commandQueue: CommandQueue,
+        letterboxAppearanceCalculator: LetterboxAppearanceCalculator,
+        dumpManager: DumpManager,
+        desktopMode: Optional<DesktopMode>,
+        @Background bgExecutor: Executor,
+        @DisplayAware configurationInteractor: ConfigurationInteractor,
+        bb10UiModeRepository: BB10UiModeRepository,
+        keyguardStateController: KeyguardStateController,
+    ) : this(
+        scope = scope,
+        thisDisplayId = thisDisplayId,
+        commandQueue = commandQueue,
+        letterboxAppearanceCalculator = letterboxAppearanceCalculator,
+        dumpManager = dumpManager,
+        desktopMode = desktopMode,
+        bgExecutor = bgExecutor,
+        configurationInteractor = configurationInteractor,
+        bb10UiModeRepository = bb10UiModeRepository,
+        keyguardStateController = keyguardStateController,
+        hasBB10Dependencies = true,
+    )
+
+    @VisibleForTesting
+    constructor(
+        scope: CoroutineScope,
+        thisDisplayId: Int,
+        commandQueue: CommandQueue,
+        letterboxAppearanceCalculator: LetterboxAppearanceCalculator,
+        dumpManager: DumpManager,
+        desktopMode: Optional<DesktopMode>,
+        bgExecutor: Executor,
+        configurationInteractor: ConfigurationInteractor,
+    ) : this(
+        scope = scope,
+        thisDisplayId = thisDisplayId,
+        commandQueue = commandQueue,
+        letterboxAppearanceCalculator = letterboxAppearanceCalculator,
+        dumpManager = dumpManager,
+        desktopMode = desktopMode,
+        bgExecutor = bgExecutor,
+        configurationInteractor = configurationInteractor,
+        bb10UiModeRepository = null,
+        keyguardStateController = null,
+        hasBB10Dependencies = false,
+    )
 
     private val useOpaqueBackground =
         if (Flags.opaqueStatusBar()) {
@@ -177,6 +232,57 @@ constructor(
             flowOf(false)
         }
 
+    @Volatile private var lastUnderlyingAttributes: StatusBarAttributes? = null
+    @Volatile private var latestRawAttributes: StatusBarAttributes? = null
+    @Volatile private var latestRawPackageName: String? = null
+
+    private fun computeEffectiveAttributes(
+        raw: StatusBarAttributes,
+        packageName: String?,
+    ): StatusBarAttributes {
+        val shouldFreezeUnderlying =
+            hasBB10Dependencies &&
+                bb10UiModeRepository?.isEnabledNow == true &&
+                keyguardStateController != null &&
+                (!keyguardStateController.isShowing || keyguardStateController.isOccluded)
+        val underlying = lastUnderlyingAttributes
+        return if (
+            shouldFreezeUnderlying &&
+                packageName == SYSTEMUI_PACKAGE_NAME &&
+                underlying != null
+        ) {
+            StatusBarAttributes(
+                appearance = underlying.appearance,
+                appearanceRegions = underlying.appearanceRegions,
+                navbarColorManagedByIme = raw.navbarColorManagedByIme,
+                requestedVisibleTypes = raw.requestedVisibleTypes,
+                letterboxDetails = underlying.letterboxDetails,
+            )
+        } else {
+            raw
+        }
+    }
+
+    private val bb10UiModeListener =
+        BB10UiModeRepository.Listener { enabled ->
+            val raw = latestRawAttributes ?: return@Listener
+            _originalStatusBarAttributes.value =
+                if (!enabled) {
+                    raw
+                } else {
+                    computeEffectiveAttributes(raw, latestRawPackageName)
+                }
+        }
+
+    private val keyguardStateCallback =
+        object : KeyguardStateController.Callback {
+            override fun onKeyguardShowingChanged() {
+                val raw = latestRawAttributes ?: return
+                _originalStatusBarAttributes.value =
+                    computeEffectiveAttributes(raw, latestRawPackageName)
+            }
+        }
+
     private val commandQueueCallback =
         object : CommandQueue.Callbacks {
             override fun showTransient(
@@ -213,7 +319,7 @@ constructor(
                 letterboxDetails: Array<LetterboxDetails>,
             ) {
                 if (displayId != thisDisplayId) return
-                _originalStatusBarAttributes.value =
+                val rawAttributes =
                     StatusBarAttributes(
                         appearance,
                         appearanceRegions.toList(),
@@ -221,6 +327,13 @@ constructor(
                         requestedVisibleTypes,
                         letterboxDetails.toList(),
                     )
+                latestRawAttributes = rawAttributes
+                latestRawPackageName = packageName
+                if (packageName != SYSTEMUI_PACKAGE_NAME) {
+                    lastUnderlyingAttributes = rawAttributes
+                }
+                _originalStatusBarAttributes.value =
+                    computeEffectiveAttributes(rawAttributes, packageName)
             }
         }
 
@@ -233,6 +346,8 @@ constructor(
         isStarted = true
         statusBarBoundsProvider?.start()
         commandQueue.addCallback(commandQueueCallback)
+        bb10UiModeRepository?.addListener(bb10UiModeListener)
+        keyguardStateController?.addCallback(keyguardStateCallback)
         dumpManager.registerCriticalDumpable(dumpableName, this)
     }
 
@@ -240,6 +355,8 @@ constructor(
         isStarted = false
         statusBarBoundsProvider?.stop()
         commandQueue.removeCallback(commandQueueCallback)
+        bb10UiModeRepository?.removeListener(bb10UiModeListener)
+        keyguardStateController?.removeCallback(keyguardStateCallback)
         dumpManager.unregisterDumpable(dumpableName)
     }
 
@@ -427,6 +544,12 @@ constructor(
         pw.println("${_originalStatusBarAttributes.value}")
         pw.println("${modifiedStatusBarAttributes.value}")
         pw.println("statusBarMode: ${statusBarMode.value}")
+        pw.println("latestRawPackageName: $latestRawPackageName")
+        pw.println("lastUnderlyingAttributes: $lastUnderlyingAttributes")
+    }
+
+    private companion object {
+        private const val SYSTEMUI_PACKAGE_NAME = "com.android.systemui"
     }
 
     /**

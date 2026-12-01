@@ -38,6 +38,7 @@ import androidx.annotation.VisibleForTesting;
 
 import com.android.internal.statusbar.StatusBarIcon;
 import com.android.systemui.Dumpable;
+import com.android.systemui.bb10.BB10UiModeRepository;
 import com.android.systemui.dagger.SysUISingleton;
 import com.android.systemui.demomode.DemoMode;
 import com.android.systemui.demomode.DemoModeController;
@@ -79,8 +80,12 @@ public class StatusBarIconControllerImpl implements Tunable,
     private final StatusBarIconList mStatusBarIconList;
     private final ArrayList<IconManager> mIconGroups = new ArrayList<>();
     private final ArraySet<String> mIconHideList = new ArraySet<>();
+    private boolean mUsingDefaultHideList = true;
     private final StatusBarPipelineFlags mStatusBarPipelineFlags;
     private final Context mContext;
+    private final BB10UiModeRepository mBB10UiModeRepository;
+    private final String mSlotRotate;
+    private final String mSlotHeadset;
 
     /**  */
     @Inject
@@ -93,11 +98,15 @@ public class StatusBarIconControllerImpl implements Tunable,
             DumpManager dumpManager,
             StatusBarIconList statusBarIconList,
             StatusBarPipelineFlags statusBarPipelineFlags,
-            BindableIconsRegistry modernIconsRegistry
+            BindableIconsRegistry modernIconsRegistry,
+            BB10UiModeRepository bb10UiModeRepository
     ) {
         mStatusBarIconList = statusBarIconList;
         mContext = context;
         mStatusBarPipelineFlags = statusBarPipelineFlags;
+        mBB10UiModeRepository = bb10UiModeRepository;
+        mSlotRotate = context.getString(com.android.internal.R.string.status_bar_rotate);
+        mSlotHeadset = context.getString(com.android.internal.R.string.status_bar_headset);
 
         commandQueue.addCallback(mCommandQueueCallbacks);
         tunerService.addTunable(this, ICON_HIDE_LIST);
@@ -105,6 +114,14 @@ public class StatusBarIconControllerImpl implements Tunable,
         dumpManager.registerDumpable(getClass().getSimpleName(), this);
 
         addModernBindableIcons(modernIconsRegistry);
+
+        bb10UiModeRepository.addListener(enabled -> {
+            for (IconManager group : new ArrayList<>(mIconGroups)) {
+                if (mIconGroups.contains(group)) {
+                    refreshIconGroup(group);
+                }
+            }
+        });
     }
 
     /**
@@ -130,6 +147,9 @@ public class StatusBarIconControllerImpl implements Tunable,
     /**  */
     @Override
     public void addIconGroup(IconManager group) {
+        if (mIconGroups.contains(group)) {
+            return;
+        }
         for (IconManager existingIconManager : mIconGroups) {
             if (existingIconManager.mGroup == group.mGroup) {
                 Log.e(TAG, "Adding new IconManager for the same ViewGroup. This could cause "
@@ -144,7 +164,7 @@ public class StatusBarIconControllerImpl implements Tunable,
         for (int i = 0; i < allSlots.size(); i++) {
             Slot slot = allSlots.get(i);
             List<StatusBarIconHolder> holders = slot.getHolderListInViewOrder();
-            boolean hidden = mIconHideList.contains(slot.getName());
+            boolean hidden = isSlotHidden(slot.getName());
 
             for (StatusBarIconHolder holder : holders) {
                 int viewIndex = mStatusBarIconList.getViewIndex(slot.getName(), holder.getTag());
@@ -155,6 +175,9 @@ public class StatusBarIconControllerImpl implements Tunable,
 
     @Override
     public void refreshIconGroup(IconManager iconManager) {
+        if (!mIconGroups.contains(iconManager)) {
+            return;
+        }
         removeIconGroup(iconManager);
         addIconGroup(iconManager);
     }
@@ -190,6 +213,7 @@ public class StatusBarIconControllerImpl implements Tunable,
     @Override
     public void removeIconGroup(IconManager group) {
         group.destroy();
+        group.setController(null);
         mIconGroups.remove(group);
     }
 
@@ -199,6 +223,7 @@ public class StatusBarIconControllerImpl implements Tunable,
         if (!ICON_HIDE_LIST.equals(key)) {
             return;
         }
+        mUsingDefaultHideList = (newValue == null);
         mIconHideList.clear();
         mIconHideList.addAll(StatusBarIconController.getIconHideList(mContext, newValue));
         List<Slot> currentSlots = mStatusBarIconList.getSlots();
@@ -225,9 +250,24 @@ public class StatusBarIconControllerImpl implements Tunable,
         }
     }
 
+    private boolean isSlotHidden(String slot) {
+        if (!mIconHideList.contains(slot)) {
+            return false;
+        }
+        // In BB10 UI Mode, show Rotation Lock and Headset icons unless the user explicitly
+        // configured a custom Tuner icon_blacklist.
+        if (mUsingDefaultHideList
+                && mBB10UiModeRepository != null
+                && mBB10UiModeRepository.isEnabledNow()
+                && (mSlotRotate.equals(slot) || mSlotHeadset.equals(slot))) {
+            return false;
+        }
+        return true;
+    }
+
     private void addSystemIcon(String slot, StatusBarIconHolder holder) {
         int viewIndex = mStatusBarIconList.getViewIndex(slot, holder.getTag());
-        boolean hidden = mIconHideList.contains(slot);
+        boolean hidden = isSlotHidden(slot);
 
         mIconGroups.forEach(l -> l.onIconAdded(viewIndex, slot, hidden, holder));
     }

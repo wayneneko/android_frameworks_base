@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Zinwa P26 Contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- BB10 Rotation Lock: circular arrow surrounding a compact padlock -->
+    <path
+        android:pathData="M18.6,12.0 A6.6,6.6 0 1,1 15.8,6.6"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.75"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <!-- Arrow head -->
+    <path
+        android:pathData="M16.9,3.9 L17.6,7.9 L13.6,7.6 Z"
+        android:fillColor="#FFFFFF" />
+    <!-- Center padlock body + shackle -->
+    <path
+        android:pathData="M9.6,11.6 H14.4 V15.4 H9.6 Z"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M10.6,11.6 V10.2 C10.6,9.4 11.2,8.8 12.0,8.8 C12.8,8.8 13.4,9.4 13.4,10.2 V11.6"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.35"
+        android:fillColor="#00000000" />
+</vector>

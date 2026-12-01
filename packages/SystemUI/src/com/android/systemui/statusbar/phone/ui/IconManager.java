@@ -33,6 +33,8 @@ import androidx.collection.MutableIntObjectMap;
 
 import com.android.internal.statusbar.StatusBarIcon;
 import com.android.internal.statusbar.StatusBarIcon.Shape;
+import com.android.systemui.bb10.BB10UiModeRepository;
+import com.android.systemui.bb10.statusbar.BB10StatusBarSlots;
 import com.android.systemui.demomode.DemoModeCommandReceiver;
 
 import com.android.systemui.kairos.KairosNetwork;
@@ -66,8 +68,10 @@ import kotlinx.coroutines.Job;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Turns info from StatusBarIconController into ImageViews in a ViewGroup.
@@ -101,6 +105,8 @@ public class IconManager implements DemoModeCommandReceiver {
     protected DemoStatusIcons mDemoStatusIcons;
 
     protected ArrayList<String> mBlockList = new ArrayList<>();
+    @Nullable
+    protected Set<String> mAllowedSlots = null;
 
     public IconManager(
             ViewGroup group,
@@ -145,7 +151,26 @@ public class IconManager implements DemoModeCommandReceiver {
     public void setBlockList(@Nullable List<String> blockList) {
         Assert.isMainThread();
         mBlockList.clear();
-        mBlockList.addAll(blockList);
+        if (blockList != null) {
+            mBlockList.addAll(blockList);
+        }
+        if (mController != null) {
+            mController.refreshIconGroup(this);
+        }
+    }
+
+    /**
+     * Atomically updates both the slot blocklist and optional allowlist (null = allow all
+     * non-blocked slots), refreshing the icon group once.
+     */
+    public void setSlotFilter(@Nullable List<String> blockList,
+            @Nullable Set<String> allowedSlots) {
+        Assert.isMainThread();
+        mBlockList.clear();
+        if (blockList != null) {
+            mBlockList.addAll(blockList);
+        }
+        mAllowedSlots = allowedSlots == null ? null : new HashSet<>(allowedSlots);
         if (mController != null) {
             mController.refreshIconGroup(this);
         }
@@ -170,7 +195,8 @@ public class IconManager implements DemoModeCommandReceiver {
             StatusBarIconHolder holder) {
         // This is a little hacky, and probably regrettable, but just set `blocked` on any icon
         // that is in our blocked list, then we'll never see it
-        if (mBlockList.contains(slot)) {
+        if (mBlockList.contains(slot)
+                || (mAllowedSlots != null && !mAllowedSlots.contains(slot))) {
             blocked = true;
         }
         return switch (holder.getType()) {
@@ -186,10 +212,22 @@ public class IconManager implements DemoModeCommandReceiver {
 
     protected StatusBarIconView addIcon(int index, String slot, boolean blocked,
             StatusBarIcon icon) {
+        StatusBarIcon resolvedIcon = maybeMapBB10Icon(slot, icon);
         StatusBarIconView view = onCreateStatusBarIconView(slot, blocked);
-        view.set(icon);
-        mGroup.addView(view, index, onCreateLayoutParams(icon.shape));
+        view.set(resolvedIcon);
+        mGroup.addView(view, index, onCreateLayoutParams(resolvedIcon.shape));
         return view;
+    }
+
+    private StatusBarIcon maybeMapBB10Icon(String slot, StatusBarIcon icon) {
+        if (icon == null) {
+            return null;
+        }
+        BB10UiModeRepository repo = BB10UiModeRepository.getInstanceOrNull();
+        if (repo != null && repo.isEnabledNow()) {
+            return BB10StatusBarSlots.mapIconForBB10(mContext, slot, icon);
+        }
+        return icon;
     }
 
     /**
@@ -314,12 +352,13 @@ public class IconManager implements DemoModeCommandReceiver {
     /** Called once an icon has been set. */
     public void onSetIcon(int viewIndex, StatusBarIcon icon) {
         StatusBarIconView view = (StatusBarIconView) mGroup.getChildAt(viewIndex);
+        StatusBarIcon resolvedIcon = maybeMapBB10Icon(view.getSlot(), icon);
         ViewGroup.LayoutParams current = view.getLayoutParams();
-        ViewGroup.LayoutParams desired = onCreateLayoutParams(icon.shape);
+        ViewGroup.LayoutParams desired = onCreateLayoutParams(resolvedIcon.shape);
         if (desired.width != current.width || desired.height != current.height) {
             view.setLayoutParams(desired);
         }
-        view.set(icon);
+        view.set(resolvedIcon);
     }
 
     /** Called once an icon holder has been set. */

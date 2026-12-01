@@ -22,6 +22,8 @@ import android.animation.ObjectAnimator;
 import android.content.res.Resources;
 import android.view.View;
 
+import com.android.systemui.bb10.BB10PeekStatusBarController;
+import com.android.systemui.bb10.BB10PeekStatusBarState;
 import com.android.systemui.res.R;
 import com.android.systemui.shared.statusbar.phone.BarTransitions;
 
@@ -35,6 +37,7 @@ public final class PhoneStatusBarTransitions extends BarTransitions {
     private final float mIconAlphaWhenOpaque;
 
     private boolean mIsHeadsUp;
+    private boolean mBB10ForceFullAlpha;
 
     private View mStartSide, mStatusIcons;
     private NetworkTraffic mNetworkTrafficStart, mNetworkTrafficCenter, mNetworkTrafficEnd;
@@ -55,8 +58,47 @@ public final class PhoneStatusBarTransitions extends BarTransitions {
         mNetworkTrafficStart.setViewPosition(0);        /* start side display */
         mNetworkTrafficCenter.setViewPosition(1);       /* center display */
         mNetworkTrafficEnd.setViewPosition(2);          /* end side display */
+        bindBB10PeekAlphaOverride(statusBarView);
         applyModeBackground(-1, getMode(), false /*animate*/);
         applyMode(getMode(), false /*animate*/);
+    }
+
+    private void bindBB10PeekAlphaOverride(PhoneStatusBarView statusBarView) {
+        final BB10PeekStatusBarController ctrl = BB10PeekStatusBarController.getInstanceOrNull();
+        if (ctrl == null) {
+            return;
+        }
+        final Runnable syncAlpha = () -> {
+            final BB10PeekStatusBarState ps = ctrl.getCurrentState();
+            final boolean force = ps.getShowBatteryPercent()
+                    || ps.getShowBlackDateHeader()
+                    || ctrl.getCurrentShadeStatusBarState().getActive();
+            if (mBB10ForceFullAlpha != force) {
+                mBB10ForceFullAlpha = force;
+                applyMode(getMode(), false /* animate */);
+            }
+        };
+        final BB10PeekStatusBarController.Listener peekListener = state -> syncAlpha.run();
+        final BB10PeekStatusBarController.ShadeListener shadeListener = state -> syncAlpha.run();
+        statusBarView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                ctrl.addListener(peekListener);
+                ctrl.addShadeListener(shadeListener);
+                syncAlpha.run();
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                ctrl.removeListener(peekListener);
+                ctrl.removeShadeListener(shadeListener);
+            }
+        });
+        if (statusBarView.isAttachedToWindow()) {
+            ctrl.addListener(peekListener);
+            ctrl.addShadeListener(shadeListener);
+            syncAlpha.run();
+        }
     }
 
     public ObjectAnimator animateTransitionTo(View v, float toAlpha) {
@@ -64,10 +106,16 @@ public final class PhoneStatusBarTransitions extends BarTransitions {
     }
 
     private float getStatusIconsAlphaFor(int mode) {
+        if (mBB10ForceFullAlpha) {
+            return ICON_ALPHA_WHEN_NOT_OPAQUE;
+        }
         return getDefaultAlphaFor(mode);
     }
 
     private float getStartSideAlphaFor(int mode) {
+        if (mBB10ForceFullAlpha) {
+            return ICON_ALPHA_WHEN_NOT_OPAQUE;
+        }
         // When there's a heads up notification, we need the start side icons to show regardless of
         // lights out mode.
         if (mIsHeadsUp) {

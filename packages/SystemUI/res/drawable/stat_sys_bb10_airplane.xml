@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Zinwa P26 Contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- BB10 Airplane: crisp solid jet pointing 45 degrees UP-AND-RIGHT -->
+    <group
+        android:rotation="45"
+        android:pivotX="12"
+        android:pivotY="12">
+        <path
+            android:pathData="M12,2.2 C12.85,2.2 13.45,3.1 13.45,4.2 V9.1 L20.8,13.6 V15.5 L13.45,13.2 V17.9 L16.2,19.8 V21.2 L12,20.0 L7.8,21.2 V19.8 L10.55,17.9 V13.2 L3.2,15.5 V13.6 L10.55,9.1 V4.2 C10.55,3.1 11.15,2.2 12,2.2 Z"
+            android:fillColor="#FFFFFF" />
+    </group>
+</vector>
