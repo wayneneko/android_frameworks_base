@@ -73,6 +73,7 @@ public class PhoneStatusBarView extends FrameLayout {
     private InsetsFetcher mInsetsFetcher;
     private int mDensity;
     private float mFontScale;
+    private boolean mBB10UiEnabled = false;
     private StatusBarLongPressGestureDetector mStatusBarLongPressGestureDetector;
     private final Region mTouchableRegion = Region.obtain();
 
@@ -305,24 +306,56 @@ public class PhoneStatusBarView extends FrameLayout {
     }
 
     private void updateSystemIconsContainerHeight() {
-        View systemIconsContainer = findViewById(R.id.system_icons);
-        ViewGroup.LayoutParams layoutParams = systemIconsContainer.getLayoutParams();
         int newSystemIconsHeight =
                 getResources().getDimensionPixelSize(R.dimen.status_bar_icon_container_height);
+        View systemIconsContainer = findViewById(R.id.system_icons);
+        ViewGroup.LayoutParams layoutParams = systemIconsContainer.getLayoutParams();
         if (layoutParams.height != newSystemIconsHeight) {
             layoutParams.height = newSystemIconsHeight;
             systemIconsContainer.setLayoutParams(layoutParams);
         }
+        View bb10LeftIcons = findViewById(R.id.bb10_left_status_icons);
+        if (bb10LeftIcons != null) {
+            ViewGroup.LayoutParams leftLp = bb10LeftIcons.getLayoutParams();
+            if (leftLp != null && leftLp.height != newSystemIconsHeight) {
+                leftLp.height = newSystemIconsHeight;
+                bb10LeftIcons.setLayoutParams(leftLp);
+            }
+        }
+    }
+
+    /**
+     * Toggles symmetric BB10 status bar edge padding and removes the right-side privacy-dot safe
+     * inset reservation when no display cutout is present, aligning resting icons 1:1 with the
+     * BB10 dropdown header.
+     */
+    public void setBB10UiEnabled(boolean enabled) {
+        if (mBB10UiEnabled == enabled) {
+            return;
+        }
+        mBB10UiEnabled = enabled;
+        updatePaddings();
+        updateSafeInsets();
     }
 
     private void updatePaddings() {
         int statusBarPaddingStart = getResources().getDimensionPixelSize(
                 R.dimen.status_bar_padding_start);
+        int statusBarPaddingEnd = getResources().getDimensionPixelSize(
+                R.dimen.status_bar_padding_end);
+        int iconsPaddingEnd = getResources().getDimensionPixelSize(
+                R.dimen.status_bar_icons_padding_end);
+        if (mBB10UiEnabled) {
+            int bb10EdgePx = Math.round(5f * getResources().getDisplayMetrics().density);
+            statusBarPaddingStart = bb10EdgePx;
+            statusBarPaddingEnd = bb10EdgePx;
+            iconsPaddingEnd = 0;
+        }
 
         findViewById(R.id.status_bar_contents).setPaddingRelative(
                 statusBarPaddingStart,
                 getResources().getDimensionPixelSize(R.dimen.status_bar_padding_top),
-                getResources().getDimensionPixelSize(R.dimen.status_bar_padding_end),
+                statusBarPaddingEnd,
                 0);
 
         findViewById(R.id.notification_lights_out)
@@ -331,9 +364,17 @@ public class PhoneStatusBarView extends FrameLayout {
         findViewById(R.id.system_icons).setPaddingRelative(
                 getResources().getDimensionPixelSize(R.dimen.status_bar_icons_padding_start),
                 getResources().getDimensionPixelSize(R.dimen.status_bar_icons_padding_top),
-                getResources().getDimensionPixelSize(R.dimen.status_bar_icons_padding_end),
+                iconsPaddingEnd,
                 getResources().getDimensionPixelSize(R.dimen.status_bar_icons_padding_bottom)
         );
+
+        View bb10BatterySlot = findViewById(R.id.bb10_battery_slot);
+        if (bb10BatterySlot != null) {
+            int batteryGapPx = Math.round(4f * getResources().getDisplayMetrics().density);
+            if (bb10BatterySlot.getPaddingEnd() != batteryGapPx) {
+                bb10BatterySlot.setPaddingRelative(0, 0, batteryGapPx, 0);
+            }
+        }
     }
 
     private void updateLayoutForCutout() {
@@ -379,10 +420,14 @@ public class PhoneStatusBarView extends FrameLayout {
         }
 
         Insets insets = mInsetsFetcher.fetchInsets();
+        boolean dropRightPrivacyReserve =
+                mBB10UiEnabled && (mDisplayCutout == null || mDisplayCutout.isEmpty());
+        int effectiveLeft = insets.left;
+        int effectiveRight = dropRightPrivacyReserve ? 0 : insets.right;
         setPadding(
-                insets.left,
+                effectiveLeft,
                 insets.top,
-                insets.right,
+                effectiveRight,
                 getPaddingBottom());
 
         // Apply negative paddings to centered area layout so that we'll actually be on the center.
@@ -391,9 +436,22 @@ public class PhoneStatusBarView extends FrameLayout {
         LayoutParams centeredAreaParams =
                 (LayoutParams) findViewById(R.id.centered_area).getLayoutParams();
         centeredAreaParams.leftMargin =
-                winRotation == Surface.ROTATION_0 ? -insets.left : 0;
+                winRotation == Surface.ROTATION_0 ? -effectiveLeft : 0;
         centeredAreaParams.rightMargin =
-                winRotation == Surface.ROTATION_0 ? -insets.right : 0;
+                winRotation == Surface.ROTATION_0 ? -effectiveRight : 0;
+
+        View row1Backdrop = findViewById(R.id.bb10_peek_row1_backdrop);
+        if (row1Backdrop != null && row1Backdrop.getLayoutParams() instanceof LayoutParams) {
+            LayoutParams backdropLp = (LayoutParams) row1Backdrop.getLayoutParams();
+            if (backdropLp.leftMargin != -effectiveLeft
+                    || backdropLp.topMargin != -insets.top
+                    || backdropLp.rightMargin != -effectiveRight) {
+                backdropLp.leftMargin = -effectiveLeft;
+                backdropLp.topMargin = -insets.top;
+                backdropLp.rightMargin = -effectiveRight;
+                row1Backdrop.setLayoutParams(backdropLp);
+            }
+        }
     }
 
     interface HasCornerCutoutFetcher {

@@ -19,6 +19,7 @@ package com.android.systemui.window.ui
 import android.util.Log
 import com.android.app.tracing.coroutines.launchTraced
 import com.android.systemui.Flags
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.lifecycle.WindowLifecycleState
 import com.android.systemui.lifecycle.repeatWhenAttached
 import com.android.systemui.lifecycle.viewModel
@@ -28,6 +29,7 @@ import com.android.systemui.window.shared.model.BlurEffect
 import com.android.systemui.window.ui.viewmodel.WindowRootViewModel
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filter
 
@@ -67,10 +69,23 @@ object WindowRootViewBinder {
                     }
 
                     launchTraced("WindowBlur") {
-                        combine(viewModel.blurRadius, viewModel.blurScale, ::Pair)
+                        val bb10Flow =
+                            BB10UiModeRepository.getInstanceOrNull()?.isBB10UiEnabled
+                                ?: MutableStateFlow(false)
+                        combine(viewModel.blurRadius, viewModel.blurScale, bb10Flow, ::Triple)
                             .filter { it.first >= 0 }
-                            .collect { (blurRadius, blurScale) ->
-                                blurChoreographer.applyBlur(BlurEffect(blurRadius, blurScale))
+                            .collect { (blurRadius, blurScale, isBB10) ->
+                                val forceNoBlur =
+                                    isBB10 ||
+                                        BB10UiModeRepository.getInstanceOrNull()?.isEnabledNow ==
+                                            true
+                                val effect =
+                                    if (forceNoBlur) {
+                                        BlurEffect(0f, 1f)
+                                    } else {
+                                        BlurEffect(blurRadius, blurScale)
+                                    }
+                                blurChoreographer.applyBlur(effect)
                             }
                     }
                     awaitCancellation()

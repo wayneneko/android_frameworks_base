@@ -17,7 +17,12 @@
 package com.android.systemui.statusbar.pipeline.mobile.ui.binder
 
 import android.annotation.ColorInt
+import android.content.Context
 import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Typeface
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.view.View.GONE
 import android.view.View.VISIBLE
@@ -25,12 +30,16 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.Space
+import android.widget.TextView
 import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.app.tracing.coroutines.launchTraced as launch
 import com.android.settingslib.graph.SignalDrawable
+import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.statusbar.BB10CellularBarsDrawable
+import com.android.systemui.bb10.statusbar.BB10RatTextMapper
 import com.android.systemui.common.ui.binder.IconViewBinder
 import com.android.systemui.lifecycle.repeatWhenAttached
 import com.android.systemui.plugins.DarkIconDispatcher
@@ -46,7 +55,9 @@ import com.android.systemui.statusbar.pipeline.shared.ui.binder.ModernStatusBarV
 import com.android.systemui.util.kotlin.pairwiseBy
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 
 data class MobileIconColors(@ColorInt val tint: Int, @ColorInt val contrast: Int)
 
@@ -67,6 +78,32 @@ object MobileIconBinder {
         val networkTypeContainer = view.requireViewById<FrameLayout>(R.id.mobile_type_container)
         val iconView = view.requireViewById<ImageView>(R.id.mobile_signal)
         val mobileDrawable = SignalDrawable(view.context)
+        val bb10CellularDrawable = BB10CellularBarsDrawable(view.context)
+        val bb10RatTextView =
+            (networkTypeContainer.findViewWithTag<BB10RatTextView>("bb10_rat_text")
+                ?: BB10RatTextView(view.context).also { tv ->
+                    tv.tag = "bb10_rat_text"
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    tv.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    tv.isSingleLine = true
+                    tv.includeFontPadding = false
+                    tv.gravity = Gravity.CENTER_VERTICAL
+                    tv.visibility = GONE
+                    networkTypeContainer.addView(
+                        tv,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Gravity.CENTER_VERTICAL,
+                        ),
+                    )
+                }).also { tv ->
+                tv.onConfigUpdated = {
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    bb10CellularDrawable.invalidateSelf()
+                    iconView.requestLayout()
+                }
+            }
         val roamingView = view.requireViewById<ImageView>(R.id.mobile_roaming)
         val roamingSpace = view.requireViewById<Space>(R.id.mobile_roaming_space)
         val endSideRoamingView = view.requireViewById<ImageView>(R.id.mobile_roaming_updated)
@@ -129,14 +166,21 @@ object MobileIconBinder {
                         }
                     }
 
-                    // Set the icon for the triangle
+                    val isBB10Flow =
+                        BB10UiModeRepository.getInstanceOrNull()?.isBB10UiEnabled ?: flowOf(false)
+
+                    // Set the icon for the triangle (or BB10 stepped vertical bars)
                     launch {
-                        viewModel.icon
-                            .pairwiseBy(initialValue = null) { oldIcon, newIcon ->
-                                // Make sure we requestLayout if the number of levels changes
+                        combine(viewModel.icon, isBB10Flow) { icon, isBB10 -> icon to isBB10 }
+                            .pairwiseBy(initialValue = null) { oldPair, newPair ->
+                                val oldIcon = oldPair?.first
+                                val oldBB10 = oldPair?.second
+                                val (newIcon, newBB10) = newPair
+                                // Make sure we requestLayout if the number of levels or style changes
                                 val shouldRequestLayout =
                                     when {
                                         oldIcon == null -> true
+                                        oldBB10 != newBB10 -> true
                                         oldIcon::class != newIcon::class &&
                                             (oldIcon is SignalIconModel.Satellite ||
                                                 newIcon is SignalIconModel.Satellite) -> true
@@ -146,26 +190,37 @@ object MobileIconBinder {
                                         }
                                         else -> false
                                     }
-                                Pair(shouldRequestLayout, newIcon)
+                                Triple(shouldRequestLayout, newIcon, newBB10)
                             }
-                            .collect { (shouldRequestLayout, newIcon) ->
+                            .collect { (shouldRequestLayout, newIcon, isBB10) ->
                                 if (newIcon is SignalIconModel.CellularTypeIconModel) {
-                                    val packedSignalDrawableState = newIcon.toSignalDrawableState()
-                                    viewModel.verboseLogger
-                                        ?.logBinderReceivedSignalCellularTypeIcon(
+                                    if (isBB10) {
+                                        bb10CellularDrawable.setSignalState(
+                                            newIcon.level,
+                                            newIcon.numberOfLevels,
+                                        )
+                                        bb10CellularDrawable.setTint(iconTint.value.tint)
+                                        iconView.setImageDrawable(bb10CellularDrawable)
+                                    } else {
+                                        val packedSignalDrawableState =
+                                            newIcon.toSignalDrawableState()
+                                        viewModel.verboseLogger
+                                            ?.logBinderReceivedSignalCellularTypeIcon(
+                                                parentView = view,
+                                                subId = viewModel.subscriptionId,
+                                                icon = newIcon,
+                                                packedSignalDrawableState =
+                                                    packedSignalDrawableState,
+                                                shouldRequestLayout = shouldRequestLayout,
+                                            )
+                                        iconView.setImageDrawable(mobileDrawable)
+                                        mobileDrawable.level = packedSignalDrawableState
+                                        viewModel.verboseLogger?.logBinderSignalIconResult(
                                             parentView = view,
                                             subId = viewModel.subscriptionId,
-                                            icon = newIcon,
-                                            packedSignalDrawableState = packedSignalDrawableState,
-                                            shouldRequestLayout = shouldRequestLayout,
+                                            unpackedLevel = mobileDrawable.unpackLevel(),
                                         )
-                                    iconView.setImageDrawable(mobileDrawable)
-                                    mobileDrawable.level = packedSignalDrawableState
-                                    viewModel.verboseLogger?.logBinderSignalIconResult(
-                                        parentView = view,
-                                        subId = viewModel.subscriptionId,
-                                        unpackedLevel = mobileDrawable.unpackLevel(),
-                                    )
+                                    }
                                 } else if (newIcon is SignalIconModel.Satellite) {
                                     viewModel.verboseLogger?.logBinderReceivedSignalSatelliteIcon(
                                         parentView = view,
@@ -187,41 +242,72 @@ object MobileIconBinder {
                         }
                     }
 
-                    // Set the network type icon
+                    // Set the network type icon (or clean compact BB10 RAT text)
                     launch {
-                        viewModel.networkTypeIcon.distinctUntilChanged().collect { dataTypeId ->
-                            viewModel.verboseLogger?.logBinderReceivedNetworkTypeIcon(
-                                view,
-                                viewModel.subscriptionId,
-                                dataTypeId,
-                            )
-                            dataTypeId?.let { IconViewBinder.bind(dataTypeId, networkTypeView) }
-                            val prevVis = networkTypeContainer.visibility
-                            networkTypeContainer.visibility =
-                                if (dataTypeId != null) VISIBLE else GONE
-
-                            if (prevVis != networkTypeContainer.visibility) {
-                                view.requestLayout()
+                        combine(
+                                viewModel.networkTypeIcon.distinctUntilChanged(),
+                                isBB10Flow.distinctUntilChanged(),
+                            ) { dataTypeId, isBB10 ->
+                                dataTypeId to isBB10
                             }
-                        }
+                            .collect { (dataTypeId, isBB10) ->
+                                viewModel.verboseLogger?.logBinderReceivedNetworkTypeIcon(
+                                    view,
+                                    viewModel.subscriptionId,
+                                    dataTypeId,
+                                )
+                                val prevVis = networkTypeContainer.visibility
+                                if (dataTypeId == null) {
+                                    networkTypeView.visibility = GONE
+                                    bb10RatTextView.visibility = GONE
+                                    networkTypeContainer.visibility = GONE
+                                } else if (isBB10) {
+                                    val ratText =
+                                        BB10RatTextMapper.mapRatIconResToText(dataTypeId.resId)
+                                    if (ratText != null) {
+                                        bb10RatTextView.text = ratText
+                                        bb10RatTextView.setTextColor(iconTint.value.tint)
+                                        bb10RatTextView.visibility = VISIBLE
+                                        networkTypeView.visibility = GONE
+                                    } else {
+                                        bb10RatTextView.visibility = GONE
+                                        IconViewBinder.bind(dataTypeId, networkTypeView)
+                                        networkTypeView.visibility = VISIBLE
+                                    }
+                                    networkTypeContainer.visibility = VISIBLE
+                                } else {
+                                    bb10RatTextView.visibility = GONE
+                                    IconViewBinder.bind(dataTypeId, networkTypeView)
+                                    networkTypeView.visibility = VISIBLE
+                                    networkTypeContainer.visibility = VISIBLE
+                                }
+
+                                if (prevVis != networkTypeContainer.visibility || isBB10) {
+                                    view.requestLayout()
+                                }
+                            }
                     }
 
                     // Set the network type background
                     launch {
-                        viewModel.networkTypeBackground.collect { background ->
-                            networkTypeContainer.setBackgroundResource(background?.resId ?: 0)
-
-                            // Tint will invert when this bit changes
-                            if (background?.resId != null) {
-                                networkTypeContainer.backgroundTintList =
-                                    ColorStateList.valueOf(iconTint.value.tint)
-                                networkTypeView.imageTintList =
-                                    ColorStateList.valueOf(iconTint.value.contrast)
-                            } else {
-                                networkTypeView.imageTintList =
-                                    ColorStateList.valueOf(iconTint.value.tint)
+                        combine(viewModel.networkTypeBackground, isBB10Flow) { bg, isBB10 ->
+                                bg to isBB10
                             }
-                        }
+                            .collect { (background, isBB10) ->
+                                val effectiveBg = if (isBB10) null else background
+                                networkTypeContainer.setBackgroundResource(effectiveBg?.resId ?: 0)
+
+                                // Tint will invert when this bit changes
+                                if (effectiveBg?.resId != null) {
+                                    networkTypeContainer.backgroundTintList =
+                                        ColorStateList.valueOf(iconTint.value.tint)
+                                    networkTypeView.imageTintList =
+                                        ColorStateList.valueOf(iconTint.value.contrast)
+                                } else {
+                                    networkTypeView.imageTintList =
+                                        ColorStateList.valueOf(iconTint.value.tint)
+                                }
+                            }
                     }
 
                     // Set the roaming indicator
@@ -236,39 +322,53 @@ object MobileIconBinder {
                         }
                     }
 
-                    // Set the activity indicators
-                    launch { viewModel.activityInVisible.collect { activityIn.isVisible = it } }
-
-                    launch { viewModel.activityOutVisible.collect { activityOut.isVisible = it } }
+                    // Set the activity indicators (hidden in BB10 mode)
+                    launch {
+                        combine(viewModel.activityInVisible, isBB10Flow) { visible, isBB10 ->
+                                visible && !isBB10
+                            }
+                            .collect { activityIn.isVisible = it }
+                    }
 
                     launch {
-                        viewModel.activityContainerVisible.collect {
-                            activityContainer.isVisible = it
-                        }
+                        combine(viewModel.activityOutVisible, isBB10Flow) { visible, isBB10 ->
+                                visible && !isBB10
+                            }
+                            .collect { activityOut.isVisible = it }
+                    }
+
+                    launch {
+                        combine(viewModel.activityContainerVisible, isBB10Flow) { visible, isBB10 ->
+                                visible && !isBB10
+                            }
+                            .collect { activityContainer.isVisible = it }
                     }
 
                     // Set the tint
                     launch {
-                        iconTint.collect { colors ->
-                            val tint = ColorStateList.valueOf(colors.tint)
-                            val contrast = ColorStateList.valueOf(colors.contrast)
+                        combine(iconTint, isBB10Flow) { colors, isBB10 -> colors to isBB10 }
+                            .collect { (colors, isBB10) ->
+                                val tint = ColorStateList.valueOf(colors.tint)
+                                val contrast = ColorStateList.valueOf(colors.contrast)
 
-                            iconView.imageTintList = tint
+                                iconView.imageTintList = tint
+                                bb10CellularDrawable.setTint(colors.tint)
+                                bb10RatTextView.setTextColor(colors.tint)
 
-                            // If the bg is visible, tint it and use the contrast for the fg
-                            if (viewModel.networkTypeBackground.value != null) {
-                                networkTypeContainer.backgroundTintList = tint
-                                networkTypeView.imageTintList = contrast
-                            } else {
-                                networkTypeView.imageTintList = tint
+                                // If the bg is visible, tint it and use the contrast for the fg
+                                if (!isBB10 && viewModel.networkTypeBackground.value != null) {
+                                    networkTypeContainer.backgroundTintList = tint
+                                    networkTypeView.imageTintList = contrast
+                                } else {
+                                    networkTypeView.imageTintList = tint
+                                }
+
+                                roamingView.imageTintList = tint
+                                endSideRoamingView.imageTintList = tint
+                                activityIn.imageTintList = tint
+                                activityOut.imageTintList = tint
+                                dotView.setDecorColor(colors.tint)
                             }
-
-                            roamingView.imageTintList = tint
-                            endSideRoamingView.imageTintList = tint
-                            activityIn.imageTintList = tint
-                            activityOut.imageTintList = tint
-                            dotView.setDecorColor(colors.tint)
-                        }
                     }
 
                     launch { decorTint.collect { tint -> dotView.setDecorColor(tint) } }
@@ -304,5 +404,14 @@ object MobileIconBinder {
                 return isCollecting
             }
         }
+    }
+}
+
+private class BB10RatTextView(context: Context) : TextView(context) {
+    var onConfigUpdated: (() -> Unit)? = null
+
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        onConfigUpdated?.invoke()
     }
 }

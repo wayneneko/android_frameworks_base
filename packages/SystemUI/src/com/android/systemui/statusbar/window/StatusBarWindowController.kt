@@ -83,6 +83,26 @@ interface StatusBarWindowController {
      */
     fun setOngoingProcessRequiresStatusBarVisible(visible: Boolean, source: String)
 
+    /**
+     * Forcibly shows the real status bar window while the BB10 Quick Settings shade is open so
+     * pulling down from immersive/fullscreen apps reveals the genuine status bar above the drawer.
+     */
+    fun setBB10ShadeStatusBarVisible(visible: Boolean) {}
+
+    /**
+     * Forcibly shows the 1x status bar window transiently during Stage 1+ of BB10 bottom-edge Peek
+     * even when the foreground app is running in fullscreen (`statusBars()` hidden), without
+     * triggering app relayout.
+     */
+    fun setBB10PeekStatusBarActive(active: Boolean) {}
+
+    /**
+     * Expands or collapses the status bar window to 2x visual height for the BB10 Peek pure-black
+     * date header while keeping reported `providedInsets` strictly 1x status bar height and
+     * keeping Row 2 non-touchable.
+     */
+    fun setBB10PeekDateExpanded(expanded: Boolean) {}
+
     fun interface Factory {
         fun create(
             context: Context,

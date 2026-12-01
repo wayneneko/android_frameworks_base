@@ -31,6 +31,7 @@ import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.app.animation.Interpolators
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.clock.ClockModernization
 import com.android.systemui.display.dagger.SystemUIDisplaySubcomponent.PerDisplaySingleton
 import com.android.systemui.lifecycle.repeatWhenAttached
@@ -46,6 +47,7 @@ import com.android.systemui.statusbar.events.shared.model.SystemEventAnimationSt
 import com.android.systemui.statusbar.events.shared.model.SystemEventAnimationState.RunningChipAnim
 import com.android.systemui.statusbar.pipeline.shared.ui.model.VisibilityModel
 import com.android.systemui.statusbar.pipeline.shared.ui.viewmodel.HomeStatusBarViewModel
+import com.android.systemui.statusbar.phone.PhoneStatusBarView
 import com.android.systemui.statusbar.phone.ui.StatusBarIconController
 import com.android.systemui.statusbar.policy.Clock
 import javax.inject.Inject
@@ -79,7 +81,11 @@ interface HomeStatusBarViewBinder {
 }
 
 @PerDisplaySingleton
-class HomeStatusBarViewBinderImpl @Inject constructor() : HomeStatusBarViewBinder {
+class HomeStatusBarViewBinderImpl
+@Inject
+constructor(
+    private val bb10UiModeRepository: BB10UiModeRepository,
+) : HomeStatusBarViewBinder {
     private data class ClockState(
         val autoHide: Boolean,
         val denyListed: Boolean,
@@ -103,8 +109,14 @@ class HomeStatusBarViewBinderImpl @Inject constructor() : HomeStatusBarViewBinde
         val rightClock: Clock? = view.findViewById(R.id.clock_right)
         val networkTrafficCenterView = view.findViewById<View>(R.id.network_traffic_holder_center)
         val networkTrafficStartView = view.findViewById<View>(R.id.network_traffic_holder_start)
+        val networkTrafficEndView = view.findViewById<View>(R.id.network_traffic_holder_end)
         val notificationIconsArea = view.requireViewById<View>(R.id.notificationIcons)
+        val startSideNotifAndChipContainer =
+            view.findViewById<View>(R.id.start_side_notif_and_chip_container)
         val batteryView = view.findViewById<View>(R.id.battery_composable_view)
+        val bb10LeftCluster = view.findViewById<View>(R.id.bb10_left_cluster)
+        val statusIconsView = view.findViewById<View>(R.id.statusIcons)
+        val nativeStatusIconsPaddingEnd = statusIconsView?.paddingEnd ?: 0
 
         // GONE because this shouldn't take space in the layout
         systemInfoView.hideInitially()
@@ -112,6 +124,7 @@ class HomeStatusBarViewBinderImpl @Inject constructor() : HomeStatusBarViewBinde
         centerClock?.hideInitially(state = View.GONE)
         rightClock?.hideInitially(state = View.GONE)
         notificationIconsArea.hideInitially()
+        bb10LeftCluster?.hideInitially(state = View.GONE)
 
         view.repeatWhenAttached {
             repeatOnLifecycle(Lifecycle.State.CREATED) {
@@ -247,9 +260,13 @@ class HomeStatusBarViewBinderImpl @Inject constructor() : HomeStatusBarViewBinde
 
                 val lightsOutView: View = view.requireViewById(R.id.notification_lights_out)
                 launch {
-                    viewModel.areNotificationsLightsOut.collect { show ->
-                        animateLightsOutView(lightsOutView, show)
-                    }
+                    combine(
+                            viewModel.areNotificationsLightsOut,
+                            bb10UiModeRepository.isBB10UiEnabled,
+                        ) { show, isBB10 ->
+                            show && !isBB10
+                        }
+                        .collect { show -> animateLightsOutView(lightsOutView, show) }
                 }
 
                 if (com.android.media.projection.flags.Flags.showStopDialogPostCallEnd()) {
@@ -284,7 +301,30 @@ class HomeStatusBarViewBinderImpl @Inject constructor() : HomeStatusBarViewBinde
                     viewModel.areaTint,
                 )
                 launch {
-                    viewModel.shouldShowOperatorNameView.collect { operatorNameView.isVisible = it }
+                    combine(
+                            viewModel.shouldShowOperatorNameView,
+                            bb10UiModeRepository.isBB10UiEnabled,
+                        ) { show, isBB10 ->
+                            show && !isBB10
+                        }
+                        .collect { operatorNameView.isVisible = it }
+                }
+
+                launch {
+                    bb10UiModeRepository.isBB10UiEnabled.collect { isBB10 ->
+                        (view as? PhoneStatusBarView)?.setBB10UiEnabled(isBB10)
+                        statusIconsView?.let { icons ->
+                            val targetPaddingEnd = if (isBB10) 0 else nativeStatusIconsPaddingEnd
+                            if (icons.paddingEnd != targetPaddingEnd) {
+                                icons.setPaddingRelative(
+                                    icons.paddingStart,
+                                    icons.paddingTop,
+                                    targetPaddingEnd,
+                                    icons.paddingBottom,
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (!ClockModernization.isEnabled) {
@@ -306,88 +346,166 @@ class HomeStatusBarViewBinderImpl @Inject constructor() : HomeStatusBarViewBinde
                     }
 
                     launch {
-                        batteryVisible.collect { isVisible ->
-                            batteryView.isVisible = isVisible
-                        }
+                        combine(
+                                batteryVisible,
+                                bb10UiModeRepository.isBB10UiEnabled,
+                            ) { isVisible, isBB10 ->
+                                isVisible && !isBB10
+                            }
+                            .collect { isVisible -> batteryView?.isVisible = isVisible }
                     }
 
                     launch {
-                        clockState.collect { state ->
-                            // We only want to hide left clock for HUN
-                            val hunBlocksClock =
-                                state.position == CLOCK_POSITION_LEFT && state.hideForHun
-
-                            // Apply denylist on top of ViewModel visibility
-                            val finalVisibility =
-                                if (
-                                    state.visibilityModel.visibility == View.VISIBLE &&
-                                        !hunBlocksClock &&
-                                        !state.autoHide &&
-                                        !state.denyListed
-                                ) {
-                                    state.visibilityModel
+                        combine(clockState, bb10UiModeRepository.isBB10UiEnabled) { state, isBB10 ->
+                                state to isBB10
+                            }
+                            .collect { (state, isBB10) ->
+                                if (isBB10) {
+                                    centerClock?.setBB10StyleEnabled(true)
+                                    leftClock.visibility = View.GONE
+                                    rightClock?.visibility = View.GONE
+                                    centerClock?.adjustVisibility(state.visibilityModel)
                                 } else {
-                                    state.visibilityModel.copy(visibility = View.GONE)
-                                }
+                                    centerClock?.setBB10StyleEnabled(false)
+                                    // We only want to hide left clock for HUN
+                                    val hunBlocksClock =
+                                        state.position == CLOCK_POSITION_LEFT && state.hideForHun
 
-                            // Pick active clock view
-                            val activeClock: Clock? =
-                                when (state.position) {
-                                    CLOCK_POSITION_CENTER -> centerClock ?: leftClock
-                                    CLOCK_POSITION_RIGHT -> rightClock ?: leftClock
-                                    CLOCK_POSITION_LEFT -> leftClock
-                                    else -> leftClock
-                                }
+                                    // Apply denylist on top of ViewModel visibility
+                                    val finalVisibility =
+                                        if (
+                                            state.visibilityModel.visibility == View.VISIBLE &&
+                                                !hunBlocksClock &&
+                                                !state.autoHide &&
+                                                !state.denyListed
+                                        ) {
+                                            state.visibilityModel
+                                        } else {
+                                            state.visibilityModel.copy(visibility = View.GONE)
+                                        }
 
-                            // Hide all clocks first
-                            leftClock.visibility = View.GONE
-                            centerClock?.visibility = View.GONE
-                            rightClock?.visibility = View.GONE
+                                    // Pick active clock view
+                                    val activeClock: Clock? =
+                                        when (state.position) {
+                                            CLOCK_POSITION_CENTER -> centerClock ?: leftClock
+                                            CLOCK_POSITION_RIGHT -> rightClock ?: leftClock
+                                            CLOCK_POSITION_LEFT -> leftClock
+                                            else -> leftClock
+                                        }
 
-                            // Show only the active one
-                            activeClock?.adjustVisibility(finalVisibility)
-                        }
-                    }
-                }
+                                    // Hide all clocks first
+                                    leftClock.visibility = View.GONE
+                                    centerClock?.visibility = View.GONE
+                                    rightClock?.visibility = View.GONE
 
-                launch {
-                    viewModel.isNotificationIconContainerVisible.collect {
-                        notificationIconsArea.adjustVisibility(it)
-                    }
-                }
-
-                launch {
-                    viewModel.systemInfoCombinedVis.collect { (baseVis, animState) ->
-                        // Broadly speaking, the baseVis controls the view.visibility, and
-                        // the animation state uses only alpha to achieve its effect. This
-                        // means that we can always modify the visibility, and if we're
-                        // animating we can use the animState to handle it. If we are not
-                        // animating, then we can use the baseVis default animation
-                        if (animState.isAnimatingChip()) {
-                            // Just apply the visibility of the view, but don't animate
-                            systemInfoView.visibility = baseVis.visibility
-                            // Now apply the animation state, with its animator
-                            when (animState) {
-                                AnimatingIn -> {
-                                    systemEventChipAnimateIn?.invoke(networkTrafficCenterView)
-                                    systemEventChipAnimateIn?.invoke(networkTrafficStartView)
-                                    systemEventChipAnimateIn?.invoke(systemInfoView)
-                                }
-                                AnimatingOut -> {
-                                    systemEventChipAnimateOut?.invoke(networkTrafficCenterView)
-                                    systemEventChipAnimateOut?.invoke(networkTrafficStartView)
-                                    systemEventChipAnimateOut?.invoke(systemInfoView)
-                                }
-                                else -> {
-                                    // Nothing to do here
+                                    // Show only the active one
+                                    activeClock?.adjustVisibility(finalVisibility)
                                 }
                             }
-                        } else {
-                            networkTrafficCenterView.adjustVisibility(baseVis)
-                            networkTrafficStartView.adjustVisibility(baseVis)
-                            systemInfoView.adjustVisibility(baseVis)
-                        }
                     }
+                }
+
+                launch {
+                    combine(
+                            viewModel.isNotificationIconContainerVisible,
+                            bb10UiModeRepository.isBB10UiEnabled,
+                        ) { vis, isBB10 ->
+                            vis to isBB10
+                        }
+                        .collect { (vis, isBB10) ->
+                            if (isBB10) {
+                                startSideNotifAndChipContainer?.visibility = View.GONE
+                                notificationIconsArea.hide(
+                                    state = View.GONE,
+                                    shouldAnimateChange = false,
+                                )
+                            } else {
+                                startSideNotifAndChipContainer?.visibility = View.VISIBLE
+                                notificationIconsArea.adjustVisibility(vis)
+                            }
+                        }
+                }
+
+                launch {
+                    combine(
+                            viewModel.systemInfoCombinedVis,
+                            bb10UiModeRepository.isBB10UiEnabled,
+                        ) { combinedVis, isBB10 ->
+                            combinedVis to isBB10
+                        }
+                        .collect { (combinedVis, isBB10) ->
+                            val (baseVis, animState) = combinedVis
+                            if (isBB10) {
+                                networkTrafficCenterView?.visibility = View.GONE
+                                networkTrafficStartView?.visibility = View.GONE
+                                networkTrafficEndView?.visibility = View.GONE
+                                if (animState.isAnimatingChip()) {
+                                    systemInfoView.visibility = baseVis.visibility
+                                    bb10LeftCluster?.visibility = baseVis.visibility
+                                    when (animState) {
+                                        AnimatingIn -> {
+                                            systemEventChipAnimateIn?.invoke(systemInfoView)
+                                            bb10LeftCluster?.let {
+                                                systemEventChipAnimateIn?.invoke(it)
+                                            }
+                                        }
+                                        AnimatingOut -> {
+                                            systemEventChipAnimateOut?.invoke(systemInfoView)
+                                            bb10LeftCluster?.let {
+                                                systemEventChipAnimateOut?.invoke(it)
+                                            }
+                                        }
+                                        else -> {}
+                                    }
+                                } else {
+                                    systemInfoView.adjustVisibility(baseVis)
+                                    bb10LeftCluster?.adjustVisibility(baseVis)
+                                }
+                            } else {
+                                bb10LeftCluster?.hide(
+                                    state = View.GONE,
+                                    shouldAnimateChange = false,
+                                )
+                                // Broadly speaking, the baseVis controls the view.visibility, and
+                                // the animation state uses only alpha to achieve its effect. This
+                                // means that we can always modify the visibility, and if we're
+                                // animating we can use the animState to handle it. If we are not
+                                // animating, then we can use the baseVis default animation
+                                if (animState.isAnimatingChip()) {
+                                    // Just apply the visibility of the view, but don't animate
+                                    systemInfoView.visibility = baseVis.visibility
+                                    // Now apply the animation state, with its animator
+                                    when (animState) {
+                                        AnimatingIn -> {
+                                            systemEventChipAnimateIn?.invoke(
+                                                networkTrafficCenterView
+                                            )
+                                            systemEventChipAnimateIn?.invoke(
+                                                networkTrafficStartView
+                                            )
+                                            systemEventChipAnimateIn?.invoke(systemInfoView)
+                                        }
+                                        AnimatingOut -> {
+                                            systemEventChipAnimateOut?.invoke(
+                                                networkTrafficCenterView
+                                            )
+                                            systemEventChipAnimateOut?.invoke(
+                                                networkTrafficStartView
+                                            )
+                                            systemEventChipAnimateOut?.invoke(systemInfoView)
+                                        }
+                                        else -> {
+                                            // Nothing to do here
+                                        }
+                                    }
+                                } else {
+                                    networkTrafficCenterView.adjustVisibility(baseVis)
+                                    networkTrafficStartView.adjustVisibility(baseVis)
+                                    networkTrafficEndView?.adjustVisibility(baseVis)
+                                    systemInfoView.adjustVisibility(baseVis)
+                                }
+                            }
+                        }
                 }
             }
         }

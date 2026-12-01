@@ -18,6 +18,7 @@ package com.android.systemui.statusbar.pipeline.shared.domain.interactor
 
 import com.android.app.tracing.FlowTracing.traceEach
 import com.android.app.tracing.TrackGroupUtils
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.dagger.qualifiers.Background
 import com.android.systemui.desktop.domain.interactor.DesktopInteractor
 import com.android.systemui.display.dagger.SystemUIDisplaySubcomponent.DisplayAware
@@ -129,11 +130,17 @@ constructor(
      * if we shouldn't be showing any part of the home status bar.
      */
     private val isHomeScreenStatusBarAllowedLegacy: Flow<Boolean> =
-        combine(currentKeyguardState, isShadeVisibleOnThisDisplay) {
+        combine(
                 currentKeyguardState,
-                isShadeVisibleOnThisDisplay ->
+                isShadeVisibleOnThisDisplay,
+                BB10UiModeRepository.globalBB10UiEnabled,
+            ) { currentKeyguardState, isShadeVisibleOnThisDisplay, isBB10UiEnabled ->
+                // In BB10 UI mode the Quick Settings drawer slides out strictly below the real
+                // PhoneStatusBarView (no duplicate shade status bar), so keep the real status bar
+                // visible throughout shade pull-down and full expansion when unlocked.
                 (currentKeyguardState == KeyguardState.GONE ||
-                    currentKeyguardState == KeyguardState.OCCLUDED) && !isShadeVisibleOnThisDisplay
+                    currentKeyguardState == KeyguardState.OCCLUDED) &&
+                    (!isShadeVisibleOnThisDisplay || isBB10UiEnabled)
             }
             .distinctUntilChanged()
             .logDiffsForTable(
@@ -152,11 +159,17 @@ constructor(
                 isShadeVisibleOnAnyDisplay,
                 occlusionInteractor.isKeyguardOccluded,
                 isShadeWindowOnThisDisplay,
-            ) { isSceneGone, isShadeVisibleOnAnyDisplay, isOccluded, isShadeWindowOnThisDisplay ->
+                BB10UiModeRepository.globalBB10UiEnabled,
+            ) {
+                isSceneGone,
+                isShadeVisibleOnAnyDisplay,
+                isOccluded,
+                isShadeWindowOnThisDisplay,
+                isBB10UiEnabled ->
                 if (isOccluded) {
                     true
                 } else if (isShadeWindowOnThisDisplay) {
-                    isSceneGone && !isShadeVisibleOnAnyDisplay
+                    isSceneGone && (!isShadeVisibleOnAnyDisplay || isBB10UiEnabled)
                 } else {
                     // When the shade is visible on another display,
                     // allow the home status bar on the current display.

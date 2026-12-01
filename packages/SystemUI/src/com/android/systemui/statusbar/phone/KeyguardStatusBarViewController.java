@@ -53,6 +53,7 @@ import com.android.keyguard.KeyguardUpdateMonitor;
 import com.android.keyguard.KeyguardUpdateMonitorCallback;
 import com.android.keyguard.logging.KeyguardLogger;
 import com.android.systemui.Flags;
+import com.android.systemui.bb10.BB10UiModeRepository;
 import com.android.systemui.communal.domain.interactor.CommunalSceneInteractor;
 import com.android.systemui.dagger.qualifiers.Background;
 import com.android.systemui.dagger.qualifiers.Main;
@@ -343,6 +344,21 @@ public class KeyguardStatusBarViewController extends ViewController<KeyguardStat
      */
     private float mExplicitAlphaByCommunal = -1f;
 
+    private final BB10UiModeRepository.Listener mBB10UiModeListener = enabled -> {
+        if (enabled) {
+            updateViewState(0f, View.INVISIBLE);
+        } else if (isKeyguardShowing()) {
+            updateViewState();
+        } else {
+            updateViewState(0f, View.INVISIBLE);
+        }
+    };
+
+    private static boolean isBB10UiModeEnabled() {
+        BB10UiModeRepository repo = BB10UiModeRepository.getInstanceOrNull();
+        return repo != null && repo.isEnabledNow();
+    }
+
     @Inject
     public KeyguardStatusBarViewController(
             @Main CoroutineDispatcher dispatcher,
@@ -533,6 +549,13 @@ public class KeyguardStatusBarViewController extends ViewController<KeyguardStat
                     false, mIconHideListObserver, UserHandle.USER_ALL);
             mIconHideListObserver.onChange(false, null);
         }
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null) {
+            bb10Repo.addListener(mBB10UiModeListener);
+        }
+        if (isBB10UiModeEnabled()) {
+            updateViewState(0f, View.INVISIBLE);
+        }
     }
 
     private ComposeView createAndBindComposeBattery() {
@@ -547,6 +570,10 @@ public class KeyguardStatusBarViewController extends ViewController<KeyguardStat
 
     @Override
     protected void onViewDetached() {
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null) {
+            bb10Repo.removeListener(mBB10UiModeListener);
+        }
         mSystemIconsContainer.setOnHoverListener(null);
         mConfigurationController.removeCallback(mConfigurationListener);
         if (mAnimationScheduler != null) {
@@ -612,6 +639,10 @@ public class KeyguardStatusBarViewController extends ViewController<KeyguardStat
         if (isMigrationEnabled()) {
             return;
         }
+        if (isBB10UiModeEnabled()) {
+            updateViewState(0f, View.INVISIBLE);
+            return;
+        }
 
         mLogger.log(TAG, LogLevel.DEBUG, "animating status bar in");
         if (mDisableStateTracker.isDisabled()) {
@@ -630,6 +661,10 @@ public class KeyguardStatusBarViewController extends ViewController<KeyguardStat
     /** Animate the keyguard status bar out. */
     public void animateKeyguardStatusBarOut(long startDelay, long duration) {
         if (isMigrationEnabled()) {
+            return;
+        }
+        if (isBB10UiModeEnabled()) {
+            updateViewState(0f, View.INVISIBLE);
             return;
         }
 
@@ -709,7 +744,8 @@ public class KeyguardStatusBarViewController extends ViewController<KeyguardStat
             return;
         }
 
-        if (mDisableStateTracker.isDisabled()) {
+        if (mDisableStateTracker.isDisabled() || isBB10UiModeEnabled()) {
+            alpha = 0f;
             visibility = View.INVISIBLE;
         }
         mView.setAlpha(alpha);
