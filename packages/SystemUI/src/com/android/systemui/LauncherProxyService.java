@@ -17,7 +17,11 @@
 package com.android.systemui;
 
 import static android.content.Intent.ACTION_PACKAGE_ADDED;
+import static android.content.Intent.ACTION_PACKAGE_REPLACED;
+import static android.content.Intent.ACTION_PACKAGE_RESTARTED;
 import static android.content.Intent.EXTRA_CHANGED_COMPONENT_NAME_LIST;
+import static android.content.pm.PackageManager.MATCH_DIRECT_BOOT_AWARE;
+import static android.content.pm.PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
 import static android.content.pm.PackageManager.MATCH_SYSTEM_ONLY;
 import static android.view.KeyEvent.KEYCODE_BACK;
 import static android.view.MotionEvent.ACTION_DOWN;
@@ -92,6 +96,9 @@ import com.android.internal.logging.UiEventLogger;
 import com.android.internal.util.ScreenshotHelper;
 import com.android.internal.util.ScreenshotRequest;
 import com.android.systemui.LauncherProxyService.LauncherProxyListener;
+import com.android.systemui.bb10.BB10Constants;
+import com.android.systemui.bb10.BB10PeekStatusBarController;
+import com.android.systemui.bb10.BB10UiModeRepository;
 import com.android.systemui.broadcast.BroadcastDispatcher;
 import com.android.systemui.contextualeducation.GestureType;
 import com.android.systemui.dagger.SysUISingleton;
@@ -185,7 +192,7 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
             internalConnectToCurrentUser("runnable: startConnectionToCurrentUser");
     private final ComponentName mRecentsComponentName;
     private final List<LauncherProxyListener> mConnectionCallbacks = new ArrayList<>();
-    private final Intent mQuickStepIntent;
+    private Intent mQuickStepIntent;
     private final ScreenshotHelper mScreenshotHelper;
     private final CommandQueue mCommandQueue;
     private final UserTracker mUserTracker;
@@ -200,6 +207,8 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
 
     private final DesktopState mDesktopState;
     private final ShadeModeInteractor mShadeModeInteractor;
+    private final BB10PeekStatusBarController mBB10PeekStatusBarController;
+    private final BB10UiModeRepository mBB10UiModeRepository;
 
     private ILauncherProxy mLauncherProxy;
     private int mConnectionBackoffAttempts;
@@ -526,6 +535,18 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
             });
         }
 
+        @Override
+        public void onBB10PeekStateChanged(boolean showBatteryPercent, boolean showBlackDateHeader,
+                boolean lingerOnCancel, boolean immediateClear) {
+            verifyCallerAndClearCallingIdentityPostMain("onBB10PeekStateChanged", () ->
+                    mBB10PeekStatusBarController.updatePeekState(
+                            showBatteryPercent,
+                            showBlackDateHeader,
+                            lingerOnCancel,
+                            immediateClear,
+                            BB10PeekStatusBarController.Source.LAUNCHER_PROXY));
+        }
+
         private boolean verifyCaller(String reason) {
             final int callerId = Binder.getCallingUserHandle().getIdentifier();
             if (callerId != mCurrentBoundedUserId || mLauncherProxy == null) {
@@ -588,8 +609,12 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
     private final BroadcastReceiver mLauncherStateChangedReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            // If adding, bind immediately
-            if (Objects.equals(intent.getAction(), ACTION_PACKAGE_ADDED)) {
+            // If adding, replacing, or restarting after force-stop, refresh target intent and bind immediately
+            final String action = intent.getAction();
+            if (Objects.equals(action, ACTION_PACKAGE_ADDED)
+                    || Objects.equals(action, ACTION_PACKAGE_REPLACED)
+                    || Objects.equals(action, ACTION_PACKAGE_RESTARTED)) {
+                mConnectionBackoffAttempts = 0;
                 updateEnabledAndBinding();
                 return;
             }
@@ -600,9 +625,21 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
                 return;
             }
 
-            // Only rebind for TouchInteractionService component from launcher
+            String prevPackage = mQuickStepIntent.getPackage();
+            Intent resolvedIntent = resolveQuickStepIntent();
+            if (!Objects.equals(resolvedIntent.getPackage(), prevPackage)) {
+                Log.i(TAG_OPS, "Rebinding QuickStep target from " + prevPackage
+                        + " to " + resolvedIntent.getPackage() + " after package change");
+                mQuickStepIntent = resolvedIntent;
+                mConnectionBackoffAttempts = 0;
+                updateEnabledAndBinding();
+                return;
+            }
+
+            // Only rebind for QUICKSTEP_SERVICE component from active target launcher package
             ResolveInfo ri = context.getPackageManager()
-                    .resolveService(new Intent(ACTION_QUICKSTEP), 0);
+                    .resolveService(new Intent(ACTION_QUICKSTEP)
+                            .setPackage(mQuickStepIntent.getPackage()), 0);
             if (ri == null) {
                 return;
             }
@@ -610,6 +647,7 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
             for (String component : compsList) {
                 if (interestingComponent.equals(component)) {
                     Log.i(TAG_OPS, "Rebinding for component [" + component + "] change");
+                    mConnectionBackoffAttempts = 0;
                     updateEnabledAndBinding();
                     return;
                 }
@@ -634,11 +672,11 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
                 return;
             }
 
-            if (!Flags.launcherProxyServiceShortReconnect()) {
-                // NOTE: When the flag is enabled, `mCurrentBoundedUSerId` is set when service
-                // binding starts.
-                mCurrentBoundedUserId = mUserTracker.getUserId();
-            }
+            // Always refresh mCurrentBoundedUserId on connect even when
+            // launcherProxyServiceShortReconnect is enabled so a trailing onServiceDisconnected()
+            // from a dying previous connection can never leave mCurrentBoundedUserId == -1 and
+            // reject verifyCaller("onBB10PeekStateChanged").
+            mCurrentBoundedUserId = mUserTracker.getUserId();
             mLauncherProxy = ILauncherProxy.Stub.asInterface(service);
 
             Bundle params = new Bundle();
@@ -741,9 +779,12 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
                         return;
                     }
                     mConnectionBackoffAttempts = 0;
+                    updateEnabledState();
                     internalConnectToCurrentUser("User changed");
                 }
             };
+
+    private final BB10UiModeRepository.Listener mBB10ModeListener = this::onBB10UiModeChanged;
 
     private final SysUiStateCallback mSysUiStateCallback =
             new SysUiStateCallback() {
@@ -783,7 +824,9 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
             DisplayRepository displayRepository,
             DesktopState desktopState,
             HeadlessSystemUserMode headlessSystemUserMode,
-            ShadeModeInteractor shadeModeInteractor
+            ShadeModeInteractor shadeModeInteractor,
+            BB10PeekStatusBarController bb10PeekStatusBarController,
+            BB10UiModeRepository bb10UiModeRepository
     ) {
         mHeadlessSystemUserMode = headlessSystemUserMode;
         // b/241601880: This component should only be running for primary users or
@@ -815,8 +858,9 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
         mConnectionBackoffAttempts = 0;
         mRecentsComponentName = ComponentName.unflattenFromString(context.getString(
                 com.android.internal.R.string.config_recentsComponentName));
-        mQuickStepIntent = new Intent(ACTION_QUICKSTEP)
-                .setPackage(mRecentsComponentName.getPackageName());
+        mBB10PeekStatusBarController = bb10PeekStatusBarController;
+        mBB10UiModeRepository = bb10UiModeRepository;
+        mQuickStepIntent = resolveQuickStepIntent();
         mPerDisplaySysUiStateRepository = perDisplaySysUiStateRepository;
         mDisplayRepository = displayRepository;
         mDefaultDisplaySysUIState = perDisplaySysUiStateRepository.get(Display.DEFAULT_DISPLAY);
@@ -841,11 +885,15 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
         mNavBarMode = navModeController.addListener(this);
 
         // Listen for launcher package changes
-        IntentFilter filter = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
+        IntentFilter filter = new IntentFilter(ACTION_PACKAGE_ADDED);
         filter.addDataScheme("package");
         filter.addDataSchemeSpecificPart(mRecentsComponentName.getPackageName(),
                 PatternMatcher.PATTERN_LITERAL);
+        filter.addDataSchemeSpecificPart(BB10Constants.BB10_LAUNCHER_PACKAGE,
+                PatternMatcher.PATTERN_LITERAL);
         filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        filter.addAction(ACTION_PACKAGE_REPLACED);
+        filter.addAction(ACTION_PACKAGE_RESTARTED);
         mContext.registerReceiver(mLauncherStateChangedReceiver, filter);
 
         mBroadcastDispatcher.registerReceiver(mUserEventReceiver,
@@ -886,6 +934,9 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
         mUserTracker.addCallback(mUserChangedCallback, mMainExecutor);
 
         wakefulnessLifecycle.addObserver(mWakefulnessLifecycleObserver);
+        if (mBB10UiModeRepository != null) {
+            mBB10UiModeRepository.addListener(mBB10ModeListener);
+        }
         // Connect to the service
         updateEnabledAndBinding();
 
@@ -969,6 +1020,13 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
     private void onStatusBarStateChanged(boolean keyguardShowing, boolean keyguardOccluded,
             boolean keyguardGoingAway, boolean bouncerShowing, boolean isDozing,
             boolean panelExpanded, boolean isDreaming, boolean communalShowing) {
+        if (mBB10PeekStatusBarController != null) {
+            mBB10PeekStatusBarController.onStatusBarWindowStateChanged(
+                    panelExpanded,
+                    keyguardShowing && !keyguardOccluded,
+                    bouncerShowing,
+                    isDozing);
+        }
         mDefaultDisplaySysUIState.setFlag(SYSUI_STATE_STATUS_BAR_KEYGUARD_SHOWING,
                         keyguardShowing && !keyguardOccluded)
                 .setFlag(SYSUI_STATE_STATUS_BAR_KEYGUARD_SHOWING_OCCLUDED,
@@ -1146,11 +1204,18 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
                     mLauncherProxy.onUnbind(new IRemoteCallback.Stub() {
                         @Override
                         public void sendResult(Bundle data) throws RemoteException {
-                            // Received Launcher reply, try to bind anew.
-                            mIsPrevServiceCleanedUp = true;
-                            if (mHandler.hasCallbacks(mDeferredBindAfterTimedOutCleanup)) {
-                                mHandler.removeCallbacks(mDeferredBindAfterTimedOutCleanup);
-                                maybeBindService();
+                            Runnable onCleanedUp = () -> {
+                                // Received Launcher reply, try to bind anew.
+                                mIsPrevServiceCleanedUp = true;
+                                if (mHandler.hasCallbacks(mDeferredBindAfterTimedOutCleanup)) {
+                                    mHandler.removeCallbacks(mDeferredBindAfterTimedOutCleanup);
+                                    maybeBindService();
+                                }
+                            };
+                            if (Looper.myLooper() == mHandler.getLooper()) {
+                                onCleanedUp.run();
+                            } else {
+                                mHandler.post(onCleanedUp);
                             }
                         }
                     });
@@ -1371,10 +1436,58 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
         }
     }
 
+    private Intent resolveQuickStepIntent() {
+        final String fallbackPackage = mRecentsComponentName != null
+                ? mRecentsComponentName.getPackageName()
+                : BB10Constants.NATIVE_LAUNCHER_PACKAGE;
+        if (mBB10UiModeRepository != null && mBB10UiModeRepository.isEnabledNow()) {
+            Intent bb10Intent = new Intent(ACTION_QUICKSTEP)
+                    .setPackage(BB10Constants.BB10_LAUNCHER_PACKAGE)
+                    .addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            final int matchFlags = MATCH_DIRECT_BOOT_AWARE | MATCH_DIRECT_BOOT_UNAWARE;
+            if (mContext.getPackageManager().resolveServiceAsUser(
+                    bb10Intent, matchFlags, mUserTracker.getUserId()) != null) {
+                return bb10Intent;
+            }
+        }
+        return new Intent(ACTION_QUICKSTEP).setPackage(fallbackPackage);
+    }
+
+    private void onBB10UiModeChanged(boolean enabled) {
+        if (mHandler.getLooper() != Looper.myLooper()) {
+            mHandler.post(this::onBB10UiModeChangedOnMain);
+        } else {
+            onBB10UiModeChangedOnMain();
+        }
+    }
+
+    private void onBB10UiModeChangedOnMain() {
+        Intent resolved = resolveQuickStepIntent();
+        if (!Objects.equals(resolved.getPackage(), mQuickStepIntent.getPackage())) {
+            Log.i(TAG_OPS, "BB10 UI mode switched; routing QuickStep from "
+                    + mQuickStepIntent.getPackage() + " to " + resolved.getPackage());
+            mQuickStepIntent = resolved;
+            updateEnabledState();
+            boolean hadActiveProxy = mLauncherProxy != null;
+            disconnectFromLauncherService("BB10 UI mode switched");
+            if (!hadActiveProxy) {
+                mHandler.removeCallbacks(mDeferredConnectionCallback);
+                mHandler.removeCallbacks(mDeferredBindAfterTimedOutCleanup);
+                mIsPrevServiceCleanedUp = true;
+            }
+            mConnectionBackoffAttempts = 0;
+            internalConnectToCurrentUser("BB10 UI mode switched");
+        }
+    }
+
     private void updateEnabledState() {
+        mQuickStepIntent = resolveQuickStepIntent();
         final int currentUser = mUserTracker.getUserId();
+        final int flags = BB10Constants.BB10_LAUNCHER_PACKAGE.equals(mQuickStepIntent.getPackage())
+                ? (MATCH_DIRECT_BOOT_AWARE | MATCH_DIRECT_BOOT_UNAWARE)
+                : MATCH_SYSTEM_ONLY;
         mIsEnabled = mContext.getPackageManager().resolveServiceAsUser(mQuickStepIntent,
-                MATCH_SYSTEM_ONLY, currentUser) != null;
+                flags, currentUser) != null;
     }
 
     @Override
@@ -1395,6 +1508,9 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
         pw.print("  mActiveNavBarRegion="); pw.println(mActiveNavBarRegion);
         pw.print("  mNavBarMode="); pw.println(mNavBarMode);
         pw.print("  mIsPrevServiceCleanedUp="); pw.println(mIsPrevServiceCleanedUp);
+        if (mBB10PeekStatusBarController != null) {
+            mBB10PeekStatusBarController.dump(pw);
+        }
         mDefaultDisplaySysUIState.dump(pw, args);
     }
 
@@ -1432,6 +1548,9 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
      */
     @VisibleForTesting()
     void shutdownForTest() {
+        if (mBB10UiModeRepository != null) {
+            mBB10UiModeRepository.removeListener(mBB10ModeListener);
+        }
         mContext.unregisterReceiver(mLauncherStateChangedReceiver);
         mIsEnabled = false;
         mHandler.removeCallbacks(mConnectionRunnable);

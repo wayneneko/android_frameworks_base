@@ -34,6 +34,8 @@ import androidx.test.filters.SmallTest
 import com.android.internal.app.AssistUtils
 import com.android.internal.logging.UiEventLogger
 import com.android.systemui.LauncherProxyService.ACTION_QUICKSTEP
+import com.android.systemui.bb10.BB10PeekStatusBarController
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.broadcast.BroadcastDispatcher
 import com.android.systemui.dagger.qualifiers.Main
 import com.android.systemui.display.data.repository.displayRepository
@@ -157,6 +159,8 @@ class LauncherProxyServiceTest : SysuiTestCase() {
     private lateinit var desktopState: FakeDesktopState
     private val fakeHeadlessSystemUserMode = HeadlessSystemUserModeFake()
     @Mock private lateinit var shadeModeInteractor: ShadeModeInteractor
+    @Mock private lateinit var bb10PeekStatusBarController: BB10PeekStatusBarController
+    @Mock private lateinit var bb10UiModeRepository: BB10UiModeRepository
 
     @Before
     fun setUp() {
@@ -497,6 +501,8 @@ class LauncherProxyServiceTest : SysuiTestCase() {
             desktopState,
             fakeHeadlessSystemUserMode,
             shadeModeInteractor,
+            bb10PeekStatusBarController,
+            bb10UiModeRepository,
         )
     }
 }
