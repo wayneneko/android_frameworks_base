@@ -29,6 +29,7 @@ import androidx.lifecycle.lifecycleScope
 import com.android.app.tracing.coroutines.launchTraced as launch
 import com.android.systemui.LauncherProxyService
 import com.android.systemui.LauncherProxyService.LauncherProxyListener
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.dagger.qualifiers.Background
 import com.android.systemui.dagger.qualifiers.Main
@@ -99,6 +100,11 @@ constructor(
             }
         }
 
+    private val bb10UiModeListener = BB10UiModeRepository.Listener { updateResources() }
+
+    private fun isBB10UiModeEnabled(): Boolean =
+        BB10UiModeRepository.getInstanceOrNull()?.isEnabledNow == true
+
     // With certain configuration changes (like light/dark changes), the nav bar will disappear
     // for a bit, causing `bottomStableInsets` to be unstable for some time. Debounce the value
     // for 500ms.
@@ -158,6 +164,7 @@ constructor(
     public override fun onViewAttached() {
         updateResources()
         launcherProxyService.addCallback(taskbarVisibilityListener)
+        BB10UiModeRepository.getInstanceOrNull()?.addListener(bb10UiModeListener)
         mView.setInsetsChangedListener(delayedInsetSetter)
         mView.setQSFragmentAttachedListener { qs: QS -> qs.setContainerController(this) }
         mView.setConfigurationChangedListener { updateResources() }
@@ -165,6 +172,7 @@ constructor(
     }
 
     override fun onViewDetached() {
+        BB10UiModeRepository.getInstanceOrNull()?.removeListener(bb10UiModeListener)
         launcherProxyService.removeCallback(taskbarVisibilityListener)
         mView.removeOnInsetsChangedListener()
         mView.removeQSFragmentAttachedListener()
@@ -206,7 +214,8 @@ constructor(
 
     fun updateResources() {
         val newSplitShadeEnabled =
-            splitShadeStateController.shouldUseSplitNotificationShade(resources)
+            !isBB10UiModeEnabled() &&
+                splitShadeStateController.shouldUseSplitNotificationShade(resources)
         val splitShadeEnabledChanged = newSplitShadeEnabled != splitShadeEnabled
         if (!SceneContainerFlag.isEnabled) {
             splitShadeEnabled = newSplitShadeEnabled
@@ -312,12 +321,22 @@ constructor(
     }
 
     private fun setQsConstraints(constraintSet: ConstraintSet) {
-        val endConstraintId = if (splitShadeEnabled) R.id.qs_edge_guideline else PARENT_ID
+        val isBB10 = isBB10UiModeEnabled()
+        val endConstraintId =
+            if (splitShadeEnabled && !isBB10) R.id.qs_edge_guideline else PARENT_ID
         constraintSet.apply {
             connect(R.id.qs_frame, END, endConstraintId, END)
-            setMargin(R.id.qs_frame, START, if (splitShadeEnabled) 0 else panelMarginHorizontal)
-            setMargin(R.id.qs_frame, END, if (splitShadeEnabled) 0 else panelMarginHorizontal)
-            setMargin(R.id.qs_frame, TOP, topMargin)
+            setMargin(
+                R.id.qs_frame,
+                START,
+                if (splitShadeEnabled || isBB10) 0 else panelMarginHorizontal,
+            )
+            setMargin(
+                R.id.qs_frame,
+                END,
+                if (splitShadeEnabled || isBB10) 0 else panelMarginHorizontal,
+            )
+            setMargin(R.id.qs_frame, TOP, if (isBB10) 0 else topMargin)
         }
     }
 

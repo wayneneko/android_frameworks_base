@@ -58,6 +58,7 @@ import com.android.keyguard.KeyguardUpdateMonitorCallback;
 import com.android.systemui.Dumpable;
 import com.android.systemui.Flags;
 import com.android.systemui.animation.ShadeInterpolation;
+import com.android.systemui.bb10.BB10UiModeRepository;
 import com.android.systemui.bouncer.shared.constants.KeyguardBouncerConstants;
 import com.android.systemui.bouncer.ui.BouncerColors;
 import com.android.systemui.dagger.SysUISingleton;
@@ -298,6 +299,7 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
 
     private final KeyguardTransitionInteractor mKeyguardTransitionInteractor;
     private final CoroutineDispatcher mMainDispatcher;
+    private final BB10UiModeRepository mBB10UiModeRepository;
     private boolean mIsBouncerToGoneTransitionRunning = false;
     private final PrimaryBouncerToDreamingTransitionViewModel
             mPrimaryBouncerToDreamingTransitionViewModel;
@@ -305,15 +307,22 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
     private final AlternateBouncerToGoneTransitionViewModel
             mAlternateBouncerToGoneTransitionViewModel;
     private final LockscreenToDreamingTransitionViewModel mLockscreenToDreamingTransitionViewModel;
+    private boolean isBB10UiModeEnabled() {
+        return mBB10UiModeRepository != null && mBB10UiModeRepository.isEnabledNow();
+    }
+
     private final Consumer<ScrimAlpha> mBouncerToGoneScrimAlphaConsumer =
             (ScrimAlpha alphas) -> {
-                mInFrontAlpha = alphas.getFrontAlpha();
+                boolean bb10 = isBB10UiModeEnabled();
+                mInFrontAlpha = bb10 ? Math.min(alphas.getFrontAlpha(), 0.88f)
+                        : alphas.getFrontAlpha();
                 mScrimInFront.setViewAlpha(mInFrontAlpha);
 
-                mNotificationsAlpha = alphas.getNotificationsAlpha();
+                mNotificationsAlpha = bb10 ? 0f : alphas.getNotificationsAlpha();
                 mNotificationsScrim.setViewAlpha(mNotificationsAlpha);
 
-                mBehindAlpha = alphas.getBehindAlpha();
+                mBehindAlpha = bb10 ? Math.min(alphas.getBehindAlpha(), 0.88f)
+                        : alphas.getBehindAlpha();
                 mScrimBehind.setViewAlpha(mBehindAlpha);
             };
 
@@ -329,7 +338,8 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
      * responsible for setting the behind alpha during the transition.
      */
     private final Consumer<TransitionStep> mGlanceableHubConsumer = (TransitionStep step) -> {
-        final float baseAlpha = ScrimState.KEYGUARD.getBehindAlpha();
+        final float baseAlpha = isBB10UiModeEnabled()
+                ? 0f : ScrimState.KEYGUARD.getBehindAlpha();
         final float transitionProgress = step.getValue();
         if (step.getTo() == LOCKSCREEN) {
             // Transitioning back to lock screen, fade in behind scrim again.
@@ -401,9 +411,18 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
             LargeScreenShadeInterpolator largeScreenShadeInterpolator,
             BlurConfig blurConfig,
             @Main Context context,
-            Lazy<WindowRootViewBlurInteractor> windowRootViewBlurInteractor) {
+            Lazy<WindowRootViewBlurInteractor> windowRootViewBlurInteractor,
+            BB10UiModeRepository bb10UiModeRepository) {
         SceneContainerFlag.assertInLegacyMode();
         mContext = context;
+        mBB10UiModeRepository = bb10UiModeRepository;
+        mBB10UiModeRepository.addListener(enabled -> {
+            if (mScrimBehind != null && mNotificationsScrim != null && mScrimInFront != null) {
+                mScrimInFront.setBlendWithMainColor(
+                        mState.shouldBlendWithMainColor() && !enabled);
+                applyAndDispatchState();
+            }
+        });
         mScrimStateListener = lightBarController::setScrimState;
         mLargeScreenShadeInterpolator = largeScreenShadeInterpolator;
         mBlurConfig = blurConfig;
@@ -680,7 +699,8 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
 
         applyState();
 
-        mScrimInFront.setBlendWithMainColor(state.shouldBlendWithMainColor());
+        mScrimInFront.setBlendWithMainColor(
+                state.shouldBlendWithMainColor() && !mBB10UiModeRepository.isEnabledNow());
 
         // Cancel blanking transitions that were pending before we requested a new state
         if (mPendingFrameCallback != null) {
@@ -1044,9 +1064,31 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
 
         assertAlphasValid();
 
+        if (mBB10UiModeRepository.isEnabledNow()) {
+            if (mState == ScrimState.BOUNCER) {
+                mBehindTint = Color.BLACK;
+                mBehindAlpha = 0.88f;
+                mNotificationsTint = Color.TRANSPARENT;
+                mNotificationsAlpha = 0f;
+                mInFrontTint = Color.TRANSPARENT;
+                mInFrontAlpha = 0f;
+            } else if (mState == ScrimState.BOUNCER_SCRIMMED) {
+                mBehindTint = Color.BLACK;
+                mBehindAlpha = 0f;
+                mNotificationsTint = Color.TRANSPARENT;
+                mNotificationsAlpha = 0f;
+                mInFrontTint = Color.BLACK;
+                mInFrontAlpha = 0.88f;
+            }
+        }
+
         if (!mExpansionAffectsAlpha) {
             debugLog("Early return in applyState");
-            if (Flags.notificationShadeBlur() && mState == ScrimState.UNLOCKED) {
+            if (mBB10UiModeRepository.isEnabledNow() && mState == ScrimState.UNLOCKED) {
+                mBehindAlpha = 0.0f;
+                mNotificationsAlpha = 0.0f;
+                mInFrontAlpha = 0.0f;
+            } else if (Flags.notificationShadeBlur() && mState == ScrimState.UNLOCKED) {
                 mBehindAlpha = 0.0f;
                 mNotificationsAlpha = 0.0f;
             }
@@ -1062,32 +1104,41 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
             if (!mScreenOffAnimationController.shouldExpandNotifications()
                     && !mAnimatingPanelExpansionOnUnlock
                     && !occluding) {
-                if (mTransparentScrimBackground) {
-                    mBehindAlpha = 0;
-                    mNotificationsAlpha = 0;
-                } else if (mClipsQsScrim) {
-                    float behindFraction = getInterpolatedFraction();
-                    behindFraction = (float) Math.pow(behindFraction, 0.8f);
-                    mBehindAlpha = 1;
-                    mNotificationsAlpha = behindFraction * getDefaultScrimAlpha();
+                if (mState == ScrimState.UNLOCKED && mBB10UiModeRepository.isEnabledNow()) {
+                    // BB10 Quick Settings Panel draws its own 87.5% #000000 panel + 12.5% dim
+                    // scrim so the underlying app/home preview stays unoccluded and crisp.
+                    mBehindAlpha = 0f;
+                    mNotificationsAlpha = 0f;
+                    mBehindTint = Color.BLACK;
+                    mInFrontAlpha = 0f;
                 } else {
-                    if (Flags.notificationShadeBlur() && isBlurCurrentlySupported()) {
-                        // TODO (b/390730594): match any spec for controlling alpha based on shade
-                        //  expansion fraction.
-                        mBehindAlpha = mState.getBehindAlpha() * mPanelExpansionFraction;
-                        mBehindTint = mState.getBehindTint();
-                        mNotificationsAlpha = mState.getNotifAlpha() * mPanelExpansionFraction;
-                        mNotificationsTint = mState.getNotifTint();
+                    if (mTransparentScrimBackground) {
+                        mBehindAlpha = 0;
+                        mNotificationsAlpha = 0;
+                    } else if (mClipsQsScrim) {
+                        float behindFraction = getInterpolatedFraction();
+                        behindFraction = (float) Math.pow(behindFraction, 0.8f);
+                        mBehindAlpha = 1;
+                        mNotificationsAlpha = behindFraction * getDefaultScrimAlpha();
                     } else {
-                        mBehindAlpha = mLargeScreenShadeInterpolator.getBehindScrimAlpha(
-                                mPanelExpansionFraction * getDefaultScrimAlpha());
-                        mNotificationsAlpha =
-                                mLargeScreenShadeInterpolator.getNotificationScrimAlpha(
-                                        mPanelExpansionFraction);
+                        if (Flags.notificationShadeBlur() && isBlurCurrentlySupported()) {
+                            // TODO (b/390730594): match any spec for controlling alpha based on shade
+                            //  expansion fraction.
+                            mBehindAlpha = mState.getBehindAlpha() * mPanelExpansionFraction;
+                            mBehindTint = mState.getBehindTint();
+                            mNotificationsAlpha = mState.getNotifAlpha() * mPanelExpansionFraction;
+                            mNotificationsTint = mState.getNotifTint();
+                        } else {
+                            mBehindAlpha = mLargeScreenShadeInterpolator.getBehindScrimAlpha(
+                                    mPanelExpansionFraction * getDefaultScrimAlpha());
+                            mNotificationsAlpha =
+                                    mLargeScreenShadeInterpolator.getNotificationScrimAlpha(
+                                            mPanelExpansionFraction);
+                        }
                     }
+                    mBehindTint = mState.getBehindTint();
+                    mInFrontAlpha = 0;
                 }
-                mBehindTint = mState.getBehindTint();
-                mInFrontAlpha = 0;
             }
 
             if ((mState == ScrimState.DREAMING || mState == ScrimState.GLANCEABLE_HUB_OVER_DREAM)
@@ -1104,63 +1155,75 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
             }
         } else if (mState == ScrimState.KEYGUARD || mState == ScrimState.SHADE_LOCKED
                 || mState == ScrimState.PULSING || mState == ScrimState.GLANCEABLE_HUB) {
-            Pair<Integer, Float> result = calculateBackStateForState(mState);
-            int behindTint = result.first;
-            float behindAlpha = result.second;
-            if (mTransitionToFullShadeProgress > 0.0f) {
-                Pair<Integer, Float> shadeResult = calculateBackStateForState(
-                        ScrimState.SHADE_LOCKED);
-                behindAlpha = MathUtils.lerp(behindAlpha, shadeResult.second,
-                        mTransitionToFullShadeProgress);
-                behindTint = ColorUtils.blendARGB(behindTint, shadeResult.first,
-                        mTransitionToFullShadeProgress);
-            } else if (mState == ScrimState.GLANCEABLE_HUB && mTransitionToFullShadeProgress == 0.0f
-                    && mBouncerHiddenFraction == KeyguardBouncerConstants.EXPANSION_HIDDEN) {
-                // Behind scrim should not be visible when idle on the glanceable hub and neither
-                // bouncer nor shade are showing.
-                behindAlpha = 0f;
-            }
-            mInFrontAlpha = mState.getFrontAlpha();
-            if (mClipsQsScrim) {
-                mNotificationsAlpha = behindAlpha;
-                mNotificationsTint = behindTint;
-                mBehindAlpha = 1;
+            if (mBB10UiModeRepository.isEnabledNow()
+                    && (mState == ScrimState.KEYGUARD || mState == ScrimState.SHADE_LOCKED)) {
                 mBehindTint = Color.BLACK;
+                mBehindAlpha = 0f;
+                mNotificationsTint = Color.TRANSPARENT;
+                mNotificationsAlpha = 0f;
+                mInFrontAlpha = 0f;
             } else {
-                mBehindAlpha = behindAlpha;
-                if (mState == ScrimState.KEYGUARD && mTransitionToFullShadeProgress > 0.0f) {
-                    mNotificationsAlpha = MathUtils
-                            .saturate(mTransitionToLockScreenFullShadeNotificationsProgress);
-                } else if (mState == ScrimState.SHADE_LOCKED) {
-                    // going from KEYGUARD to SHADE_LOCKED state
-                    if (Flags.notificationShadeBlur()) {
-                        mNotificationsAlpha = mState.getNotifAlpha() * getInterpolatedFraction();
-                    } else {
-                        mNotificationsAlpha = getInterpolatedFraction();
-                    }
+                Pair<Integer, Float> result = calculateBackStateForState(mState);
+                int behindTint = result.first;
+                float behindAlpha = result.second;
+                if (mTransitionToFullShadeProgress > 0.0f) {
+                    Pair<Integer, Float> shadeResult = calculateBackStateForState(
+                            ScrimState.SHADE_LOCKED);
+                    behindAlpha = MathUtils.lerp(behindAlpha, shadeResult.second,
+                            mTransitionToFullShadeProgress);
+                    behindTint = ColorUtils.blendARGB(behindTint, shadeResult.first,
+                            mTransitionToFullShadeProgress);
                 } else if (mState == ScrimState.GLANCEABLE_HUB
-                        && mTransitionToFullShadeProgress == 0.0f) {
-                    // Notification scrim should not be visible on the glanceable hub unless the
-                    // shade is showing or transitioning in. Otherwise the notification scrim will
-                    // be visible as the bouncer transitions in or after the notification shade
-                    // closes.
-                    mNotificationsAlpha = 0;
-                } else {
-                    mNotificationsAlpha = Math.max(1.0f - getInterpolatedFraction(), mQsExpansion);
+                        && mTransitionToFullShadeProgress == 0.0f
+                        && mBouncerHiddenFraction == KeyguardBouncerConstants.EXPANSION_HIDDEN) {
+                    // Behind scrim should not be visible when idle on the glanceable hub and
+                    // neither bouncer nor shade are showing.
+                    behindAlpha = 0f;
                 }
-                mNotificationsTint = mState.getNotifTint();
-                mBehindTint = behindTint;
-            }
+                mInFrontAlpha = mState.getFrontAlpha();
+                if (mClipsQsScrim) {
+                    mNotificationsAlpha = behindAlpha;
+                    mNotificationsTint = behindTint;
+                    mBehindAlpha = 1;
+                    mBehindTint = Color.BLACK;
+                } else {
+                    mBehindAlpha = behindAlpha;
+                    if (mState == ScrimState.KEYGUARD && mTransitionToFullShadeProgress > 0.0f) {
+                        mNotificationsAlpha = MathUtils
+                                .saturate(mTransitionToLockScreenFullShadeNotificationsProgress);
+                    } else if (mState == ScrimState.SHADE_LOCKED) {
+                        // going from KEYGUARD to SHADE_LOCKED state
+                        if (Flags.notificationShadeBlur()) {
+                            mNotificationsAlpha =
+                                    mState.getNotifAlpha() * getInterpolatedFraction();
+                        } else {
+                            mNotificationsAlpha = getInterpolatedFraction();
+                        }
+                    } else if (mState == ScrimState.GLANCEABLE_HUB
+                            && mTransitionToFullShadeProgress == 0.0f) {
+                        // Notification scrim should not be visible on the glanceable hub unless the
+                        // shade is showing or transitioning in. Otherwise the notification scrim
+                        // will be visible as the bouncer transitions in or after the notification
+                        // shade closes.
+                        mNotificationsAlpha = 0;
+                    } else {
+                        mNotificationsAlpha =
+                                Math.max(1.0f - getInterpolatedFraction(), mQsExpansion);
+                    }
+                    mNotificationsTint = mState.getNotifTint();
+                    mBehindTint = behindTint;
+                }
 
-            // At the end of a launch animation over the lockscreen, the state is either KEYGUARD or
-            // SHADE_LOCKED and this code is called. We have to set the notification alpha to 0
-            // otherwise there is a flicker to its previous value.
-            boolean hideNotificationScrim = (mState == ScrimState.KEYGUARD
-                    && mTransitionToFullShadeProgress == 0
-                    && mQsExpansion == 0
-                    && !mClipsQsScrim);
-            if (mKeyguardOccluded || hideNotificationScrim) {
-                mNotificationsAlpha = 0;
+                // At the end of a launch animation over the lockscreen, the state is either
+                // KEYGUARD or SHADE_LOCKED and this code is called. We have to set the notification
+                // alpha to 0 otherwise there is a flicker to its previous value.
+                boolean hideNotificationScrim = (mState == ScrimState.KEYGUARD
+                        && mTransitionToFullShadeProgress == 0
+                        && mQsExpansion == 0
+                        && !mClipsQsScrim);
+                if (mKeyguardOccluded || hideNotificationScrim) {
+                    mNotificationsAlpha = 0;
+                }
             }
         }
         if (mState != ScrimState.UNLOCKED) {
@@ -1318,7 +1381,8 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
             // Blur the notification scrim as needed. The blur is needed only when we show the
             // expanded shade behind the bouncer. Without it, the notification scrim outline is
             // visible behind the bouncer.
-            mNotificationsScrim.setBlurRadius(mState.getNotifBlurRadius());
+            mNotificationsScrim.setBlurRadius(
+                    mBB10UiModeRepository.isEnabledNow() ? 0f : mState.getNotifBlurRadius());
         }
 
         // We also want to hide FLAG_SHOW_WHEN_LOCKED activities under the scrim.

@@ -32,6 +32,7 @@ import com.android.internal.logging.UiEventLogger
 import com.android.keyguard.BouncerPanelExpansionCalculator
 import com.android.systemui.Dumpable
 import com.android.systemui.animation.ShadeInterpolation
+import com.android.systemui.bb10.qs.BB10QuickSettingsDependencies
 import com.android.systemui.classifier.Classifier
 import com.android.systemui.classifier.domain.interactor.FalsingInteractor
 import com.android.systemui.common.ui.domain.interactor.ConfigurationInteractor
@@ -52,6 +53,7 @@ import com.android.systemui.media.remedia.shared.flag.MediaControlsInComposeFlag
 import com.android.systemui.media.remedia.ui.compose.MediaUiBehavior
 import com.android.systemui.media.remedia.ui.viewmodel.MediaCarouselVisibility
 import com.android.systemui.media.remedia.ui.viewmodel.MediaViewModel
+import com.android.systemui.plugins.FalsingManager
 import com.android.systemui.plugins.statusbar.StatusBarStateController
 import com.android.systemui.qs.FooterActionsController
 import com.android.systemui.qs.QSEvent
@@ -119,6 +121,7 @@ constructor(
     private val mediaCarouselInteractor: MediaCarouselInteractor,
     val mediaViewModelFactory: MediaViewModel.Factory,
     shadeStatusBarComponentsInteractor: ShadeStatusBarComponentsInteractor,
+    val bb10Dependencies: BB10QuickSettingsDependencies,
 ) : Dumpable, ExclusiveActivatable() {
 
     val containerViewModel = containerViewModelFactory.create(supportsBrightnessMirroring = true)
@@ -332,6 +335,42 @@ constructor(
                 },
         )
 
+    val isMediaPlaying by
+        hydrator.hydratedStateOf(
+            traceName = "isMediaPlaying",
+            initialValue = bb10Dependencies.isMediaPlaying.value,
+            source = bb10Dependencies.isMediaPlaying,
+        )
+
+    val isBB10UiEnabled by
+        hydrator.hydratedStateOf(
+            traceName = "isBB10UiEnabled",
+            initialValue = bb10Dependencies.bb10UiModeRepository.isEnabledNow,
+            source = bb10Dependencies.bb10UiModeRepository.isBB10UiEnabled,
+        )
+
+    val isBB10Shade: Boolean
+        get() =
+            isBB10UiEnabled &&
+                (statusBarState == StatusBarState.SHADE ||
+                    statusBarState == StatusBarState.KEYGUARD ||
+                    statusBarState == StatusBarState.SHADE_LOCKED)
+
+    val isBB10UnlockedShade: Boolean
+        get() = isBB10UiEnabled && statusBarState == StatusBarState.SHADE
+
+    val bb10PanelExpansionFraction: Float
+        get() =
+            when (statusBarState) {
+                StatusBarState.KEYGUARD -> qsExpansion.coerceIn(0f, 1f)
+                StatusBarState.SHADE_LOCKED ->
+                    minOf(
+                        if (qsExpansion >= 0f) qsExpansion.coerceIn(0f, 1f) else 1f,
+                        panelExpansionFraction.coerceIn(0f, 1f),
+                    )
+                else -> panelExpansionFraction.coerceIn(0f, 1f)
+            }
+
     val qsMediaInRow: Boolean
         get() = qsMediaInRowViewModel.shouldMediaShowInRow
 
@@ -370,6 +409,14 @@ constructor(
     private val qqsMediaExpansion: Float
         get() =
             if (qqsMediaInRow && collapsedLandscapeMedia) {
+                MediaHostState.COLLAPSED
+            } else {
+                MediaHostState.EXPANDED
+            }
+
+    private val qsMediaExpansion: Float
+        get() =
+            if (isBB10Shade) {
                 MediaHostState.COLLAPSED
             } else {
                 MediaHostState.EXPANDED
@@ -490,6 +537,14 @@ constructor(
         falsingInteractor.isFalseTouch(Classifier.QS_SWIPE_NESTED)
     }
 
+    fun recordBB10QsTap() {
+        falsingInteractor.isFalseTap(FalsingManager.NO_PENALTY)
+    }
+
+    fun recordBB10QsHorizontalSwipe() {
+        falsingInteractor.isFalseTouch(Classifier.QS_SWIPE_SIDE)
+    }
+
     fun onQQSOpen() {
         uiEventLogger.log(QSEvent.QQS_PANEL_EXPANDED)
     }
@@ -506,6 +561,7 @@ constructor(
             launch { hydrateSquishinessInteractor() }
             if (usingMedia && !MediaControlsInComposeFlag.isEnabled) {
                 launch { hydrateQqsMediaExpansion() }
+                launch { hydrateQsMediaExpansion() }
                 launch { hydrateMediaSquishiness() }
                 launch { hydrateMediaDisappearParameters() }
             }
@@ -526,7 +582,7 @@ constructor(
             init(LOCATION_QQS)
         }
         qsMediaHost.apply {
-            expansion = MediaHostState.EXPANDED
+            expansion = qsMediaExpansion
             showsOnlyActiveMedia = false
             init(LOCATION_QS)
         }
@@ -539,6 +595,10 @@ constructor(
 
     private suspend fun hydrateQqsMediaExpansion() {
         snapshotFlow { qqsMediaExpansion }.collect { qqsMediaHost.expansion = it }
+    }
+
+    private suspend fun hydrateQsMediaExpansion() {
+        snapshotFlow { qsMediaExpansion }.collect { qsMediaHost.expansion = it }
     }
 
     private suspend fun hydrateMediaSquishiness() {

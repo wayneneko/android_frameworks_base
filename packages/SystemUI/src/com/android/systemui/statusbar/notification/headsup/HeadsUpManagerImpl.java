@@ -35,6 +35,7 @@ import com.android.internal.logging.UiEvent;
 import com.android.internal.logging.UiEventLogger;
 import com.android.internal.policy.SystemBarUtils;
 import com.android.systemui.EventLogTags;
+import com.android.systemui.bb10.BB10UiModeRepository;
 import com.android.systemui.dagger.SysUISingleton;
 import com.android.systemui.dagger.qualifiers.Main;
 import com.android.systemui.plugins.statusbar.StatusBarStateController;
@@ -302,6 +303,12 @@ public class HeadsUpManagerImpl
     @Override
     public void showNotification(
             @NonNull NotificationEntry entry, boolean isFromUserOpenAction) {
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null && bb10Repo.isEnabledNow()
+                && mStatusBarState == StatusBarState.SHADE) {
+            entry.setInterruption();
+            return;
+        }
         if (hasMismatchedEntry(entry)) {
             mLogger.logNotifEntryMismatch("showNotification", entry);
         }

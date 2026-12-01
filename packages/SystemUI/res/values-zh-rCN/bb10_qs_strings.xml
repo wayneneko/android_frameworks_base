@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Zinwa P26 Contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <string name="bb10_qs_brightness">亮度</string>
+    <string name="bb10_qs_edit_tiles">编辑快捷设置</string>
+    <string name="bb10_qs_collapse_cd">收起快捷设置</string>
+    <string name="bb10_qs_brightness_slider_cd">屏幕亮度</string>
+    <string name="bb10_qs_display_settings_cd">显示设置</string>
+</resources>
