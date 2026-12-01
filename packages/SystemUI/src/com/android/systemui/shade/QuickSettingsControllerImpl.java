@@ -70,6 +70,7 @@ import com.android.internal.policy.SystemBarUtils;
 import com.android.systemui.DejankUtils;
 import com.android.systemui.Dumpable;
 import com.android.systemui.Flags;
+import com.android.systemui.bb10.BB10UiModeRepository;
 import com.android.systemui.classifier.Classifier;
 import com.android.systemui.communal.ui.viewmodel.CommunalTransitionViewModel;
 import com.android.systemui.dagger.SysUISingleton;
@@ -329,6 +330,7 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
     private final QS.ScrollListener mQsScrollListener = this::onScroll;
 
     private final WindowManagerProvider mWindowManagerProvider;
+    private final BB10UiModeRepository mBB10UiModeRepository;
 
     @Inject
     public QuickSettingsControllerImpl(
@@ -371,7 +373,8 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
             Lazy<CommunalTransitionViewModel> communalTransitionViewModelLazy,
             Lazy<LargeScreenHeaderHelper> largeScreenHeaderHelperLazy,
             WindowManagerProvider windowManagerProvider,
-            SelectedUserInteractor selectedUserInteractor
+            SelectedUserInteractor selectedUserInteractor,
+            BB10UiModeRepository bb10UiModeRepository
     ) {
         mDisplaySubcomponentRepository = displaySubcomponentRepository;
         mShadeDisplaysInteractorLazy = shadeDisplaysInteractorLazy;
@@ -383,7 +386,8 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
         mKeyguardStatusBar = mPanelView.findViewById(R.id.keyguard_header);
         mResources = mPanelView.getResources();
         mSplitShadeStateController = splitShadeStateController;
-        mSplitShadeEnabled = mSplitShadeStateController.shouldUseSplitNotificationShade(mResources);
+        mSplitShadeEnabled = !bb10UiModeRepository.isEnabledNow()
+                && mSplitShadeStateController.shouldUseSplitNotificationShade(mResources);
         mQsFrameTranslateController = qsFrameTranslateController;
         mPulseExpansionHandler = pulseExpansionHandler;
         pulseExpansionHandler.setPulseExpandAbortListener(() -> {
@@ -437,6 +441,18 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
         dumpManager.registerDumpable(this);
 
         mWindowManagerProvider = windowManagerProvider;
+        mBB10UiModeRepository = bb10UiModeRepository;
+        mBB10UiModeRepository.addListener(enabled -> {
+            updateResources();
+            if (isQsFragmentCreated()) {
+                updateMinHeight();
+                setClippingBounds();
+            }
+        });
+    }
+
+    private boolean isBB10UnlockedShade() {
+        return mBarState == SHADE && mBB10UiModeRepository.isEnabledNow();
     }
 
     @VisibleForTesting
@@ -480,7 +496,9 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
     }
 
     void updateResources() {
-        mSplitShadeEnabled = mSplitShadeStateController.shouldUseSplitNotificationShade(mResources);
+        final boolean bb10Enabled = mBB10UiModeRepository.isEnabledNow();
+        mSplitShadeEnabled = !bb10Enabled
+                && mSplitShadeStateController.shouldUseSplitNotificationShade(mResources);
         if (mQs != null) {
             mQs.setInSplitShade(mSplitShadeEnabled);
         }
@@ -488,8 +506,8 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
                 mResources.getDimensionPixelSize(
                         R.dimen.split_shade_notifications_scrim_margin_bottom);
 
-        mUseLargeScreenShadeHeader =
-                LargeScreenUtils.shouldUseLargeScreenShadeHeader(mPanelView.getResources());
+        mUseLargeScreenShadeHeader = !bb10Enabled
+                && LargeScreenUtils.shouldUseLargeScreenShadeHeader(mPanelView.getResources());
         mLargeScreenShadeHeaderHeight =
                 mLargeScreenHeaderHelperLazy.get().getLargeScreenHeaderHeight();
         int topMargin = mUseLargeScreenShadeHeader ? mLargeScreenShadeHeaderHeight :
@@ -604,7 +622,8 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
         }
         // TODO (b/265193930): remove dependency on NPVC
         // Let's reject anything at the very bottom around the home handle in gesture nav
-        if (mPanelViewControllerLazy.get().isInGestureNavHomeHandleArea(y)) {
+        if (!(mBB10UiModeRepository.isEnabledNow() && mBarState == KEYGUARD && getExpanded())
+                && mPanelViewControllerLazy.get().isInGestureNavHomeHandleArea(y)) {
             return false;
         }
         return y <= mNotificationStackScrollLayoutController.getBottomMostNotificationBottom()
@@ -645,6 +664,9 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
             case 2: // Left side pulldown
                 showQsOverride = mQs.getView().isLayoutRtl() ? w - region < x : x < region;
                 break;
+        }
+        if (mBB10UiModeRepository.isEnabledNow()) {
+            showQsOverride = true;
         }
         showQsOverride &= mBarState == StatusBarState.SHADE;
 
@@ -736,13 +758,20 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
             return false;
         }
         boolean keyguardShowing = mBarState == KEYGUARD;
-        if (!isExpansionEnabled() || mCollapsedOnDown || (keyguardShowing
+        boolean bb10Enabled = mBB10UiModeRepository.isEnabledNow();
+        if (!isExpansionEnabled() || (mCollapsedOnDown && !(keyguardShowing && bb10Enabled))
+                || (keyguardShowing
+                && !bb10Enabled
                 && mKeyguardBypassController.getBypassEnabled() && !Flags.expandQsBypassEnabled())
-                || mSplitShadeEnabled) {
+                || mSplitShadeEnabled || isBB10UnlockedShade()) {
             return false;
         }
         int headerTop, headerBottom;
-        if (keyguardShowing || mQs == null) {
+        if (keyguardShowing && bb10Enabled) {
+            headerTop = 0;
+            headerBottom = Math.max(mKeyguardStatusBar.getBottom(),
+                    Math.round(mStatusBarMinHeight * 1.4f));
+        } else if (keyguardShowing || mQs == null) {
             headerTop = mKeyguardStatusBar.getTop();
             headerBottom = mKeyguardStatusBar.getBottom();
         } else {
@@ -982,6 +1011,9 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
 
     void setBarState(int barState) {
         mBarState = barState;
+        if (mBarState == KEYGUARD && mBB10UiModeRepository.isEnabledNow()) {
+            mCollapsedOnDown = false;
+        }
     }
 
     /** */
@@ -1196,7 +1228,7 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
 
     void updateMinHeight() {
         float previousMin = mMinExpansionHeight;
-        if (mBarState == KEYGUARD || mSplitShadeEnabled) {
+        if (mBarState == KEYGUARD || mSplitShadeEnabled || mBB10UiModeRepository.isEnabledNow()) {
             mMinExpansionHeight = 0;
         } else {
             mMinExpansionHeight = mQs.getQsMinExpansionHeight();
@@ -1242,16 +1274,20 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
         float qsExpansionFraction = computeExpansionFraction();
         final int qsPanelBottomY = calculateBottomPosition(qsExpansionFraction);
         int top = calculateTopClippingBound(qsPanelBottomY);
-        // Split shade has no QQS
+        // Split shade and BB10 mode have no QQS.
+        final boolean hideQqsForMode = mSplitShadeEnabled || mBB10UiModeRepository.isEnabledNow();
         final boolean qqsVisible;
         if (shadeQsvisibleLogic()) {
-            qqsVisible = !mSplitShadeEnabled && qsExpansionFraction == 0 && top > 0;
+            qqsVisible = !hideQqsForMode && qsExpansionFraction == 0 && top > 0;
         } else {
-            qqsVisible = !mSplitShadeEnabled && qsExpansionFraction == 0 && qsPanelBottomY > 0;
+            qqsVisible = !hideQqsForMode && qsExpansionFraction == 0 && qsPanelBottomY > 0;
         }
 
         final boolean qsVisible = qsExpansionFraction > 0;
-        final boolean qsOrQqsVisible = qqsVisible || qsVisible;
+        final boolean bb10ShadeQsVisible = isBB10UnlockedShade()
+                && mShadeExpandedFraction > 0f
+                && (qsVisible || !mPanelViewControllerLazy.get().isTrackingHeadsUp());
+        final boolean qsOrQqsVisible = qqsVisible || qsVisible || bb10ShadeQsVisible;
 
         int bottom = calculateBottomClippingBound(top);
         int left = calculateLeftClippingBound();
@@ -1358,13 +1394,15 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
             mVisible = qsVisible;
             mQs.setQsVisible(qsVisible);
             if (mEnableClipping) {
+                boolean enableFancyClip = qsVisible && !mSplitShadeEnabled
+                        && !mBB10UiModeRepository.isEnabledNow();
                 mQs.setFancyClipping(
                         mDisplayLeftInset,
                         clipTop,
                         mDisplayRightInset,
                         clipBottom,
                         radius,
-                        qsVisible && !mSplitShadeEnabled,
+                        enableFancyClip,
                         mIsFullWidth);
             }
 

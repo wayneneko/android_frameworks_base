@@ -39,6 +39,7 @@ import com.android.systemui.Dumpable
 import com.android.systemui.Flags
 import com.android.systemui.Flags.checkDesktopModeForSpacialModelAppPushback
 import com.android.systemui.animation.ShadeInterpolation
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.dagger.qualifiers.Application
 import com.android.systemui.desktop.DesktopModeRepository
@@ -89,6 +90,7 @@ constructor(
     private val focusedDisplayRepository: FocusedDisplayRepository,
     @Application private val applicationScope: CoroutineScope,
     private val desktopModeRepository: DesktopModeRepository,
+    private val bb10UiModeRepository: BB10UiModeRepository,
     dumpManager: DumpManager,
 ) : ShadeExpansionListener, Dumpable {
     companion object {
@@ -277,6 +279,10 @@ constructor(
         combinedBlur = max(combinedBlur, blurUtils.blurRadiusOfRatio(transitionToFullShadeProgress))
         var shadeRadius = max(combinedBlur, wakeAndUnlockBlurRadius)
 
+        val disableBlurForBB10 = bb10UiModeRepository.isEnabledNow
+        if (disableBlurForBB10) {
+            return Pair(0, 0f)
+        }
         if (areBlursDisabledForAppLaunch || blursDisabledForUnlock) {
             shadeRadius = 0f
         }
@@ -480,6 +486,13 @@ constructor(
             keyguardStateController.addCallback(keyguardStateCallback)
         }
         statusBarStateController.addCallback(statusBarStateCallback)
+        bb10UiModeRepository.addListener { enabled ->
+            if (enabled) {
+                shadeAnimation.skipTo(0)
+                brightnessMirrorSpring.skipTo(0)
+            }
+            scheduleUpdate()
+        }
         notificationShadeWindowController.setScrimsVisibilityListener {
             // Stop blur effect when scrims is opaque to avoid unnecessary GPU composition.
             visibility ->
@@ -714,6 +727,9 @@ constructor(
      * lockscreen, the wallpaper isn't blurred.
      */
     private fun shouldApplyShadeBlur(): Boolean {
+        if (bb10UiModeRepository.isEnabledNow) {
+            return false
+        }
         val state = statusBarStateController.state
         return (state == StatusBarState.SHADE || state == StatusBarState.SHADE_LOCKED) &&
             !keyguardStateController.isKeyguardFadingAway

@@ -16,6 +16,7 @@ import com.android.systemui.Dumpable
 import com.android.systemui.ExpandHelper
 import com.android.systemui.Flags
 import com.android.systemui.Gefingerpoken
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.classifier.Classifier
 import com.android.systemui.classifier.FalsingCollector
 import com.android.systemui.dagger.SysUISingleton
@@ -89,6 +90,7 @@ constructor(
     private val shadeLockscreenInteractorLazy: Lazy<ShadeLockscreenInteractor>,
     private val deviceEntryInteractor: DeviceEntryInteractor,
     naturalScrollingSettingObserver: NaturalScrollingSettingObserver,
+    private val bb10UiModeRepository: BB10UiModeRepository,
 ) : Dumpable {
     private var pulseHeight: Float = 0f
 
@@ -309,6 +311,9 @@ constructor(
 
     /** @return true if the interaction is accepted, false if it should be cancelled */
     internal fun canDragDown(startingChild: View? = null): Boolean {
+        if (bb10UiModeRepository.isEnabledNow) {
+            return false
+        }
         if (SceneContainerFlag.isEnabled) {
             // In flexiglass, dragging on lockscreen always opens the shade, notifications cannot be
             // peeked anymore. Details on that decision in b/445863936.
@@ -417,6 +422,9 @@ constructor(
      * @param view The view to check or `null` to check if it's enabled at all
      */
     internal fun isDragDownEnabledForView(view: ExpandableView?): Boolean {
+        if (bb10UiModeRepository.isEnabledNow) {
+            return false
+        }
         if (isDragDownAnywhereEnabled) {
             return true
         }
@@ -436,9 +444,10 @@ constructor(
     /** @return if drag down is enabled anywhere, not just on selected views. */
     internal val isDragDownAnywhereEnabled: Boolean
         get() =
-            (statusBarStateController.getState() == StatusBarState.KEYGUARD &&
-                (!keyguardBypassController.bypassEnabled || Flags.expandQsBypassEnabled()) &&
-                (isQsFullyCollapsed || useSplitShade))
+            !bb10UiModeRepository.isEnabledNow &&
+                (statusBarStateController.getState() == StatusBarState.KEYGUARD &&
+                    (!keyguardBypassController.bypassEnabled || Flags.expandQsBypassEnabled()) &&
+                    (isQsFullyCollapsed || useSplitShade))
 
     /** The amount in pixels that the user has dragged down. */
     internal var dragDownAmount = 0f

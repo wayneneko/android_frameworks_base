@@ -21,6 +21,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.Canvas
+import android.graphics.Color as AndroidColor
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.Rect
@@ -36,13 +37,16 @@ import android.widget.FrameLayout
 import androidx.annotation.VisibleForTesting
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement.spacedBy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
@@ -56,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -68,6 +73,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.approachLayout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onLayoutRectChanged
@@ -78,6 +84,7 @@ import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -92,6 +99,8 @@ import androidx.compose.ui.unit.round
 import androidx.compose.ui.util.fastRoundToInt
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -112,9 +121,14 @@ import com.android.compose.modifiers.height
 import com.android.compose.modifiers.padding
 import com.android.compose.modifiers.thenIf
 import com.android.compose.theme.PlatformTheme
+import com.android.internal.policy.SystemBarUtils
 import com.android.systemui.Dumpable
 import com.android.systemui.Flags
 import com.android.systemui.Flags.notificationShadeBlur
+import com.android.systemui.bb10.qs.BB10QsDarkPalette
+import com.android.systemui.bb10.qs.BB10QsLightPalette
+import com.android.systemui.bb10.qs.BB10QuickSettingsPanel
+import com.android.systemui.statusbar.StatusBarState
 import com.android.systemui.brightness.ui.compose.BrightnessSliderContainer
 import com.android.systemui.brightness.ui.compose.ContainerColors
 import com.android.systemui.compose.modifiers.sysUiResTagContainer
@@ -165,6 +179,9 @@ import com.android.systemui.util.println
 import java.io.PrintWriter
 import java.util.function.Consumer
 import javax.inject.Inject
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
@@ -203,7 +220,10 @@ constructor(
     private val scrollState = ScrollState(0)
     private val locationTemp = IntArray(2)
     private var bottomBarPositionInRoot = IntRect(IntOffset(0, 0), 0)
+    private var bb10ScrollableGridBoundsInRoot = IntRect.Zero
     private var bottomContentPadding by mutableIntStateOf(0)
+    private var bb10CanScrollForward = false
+    private var bb10CanScrollBackward = false
     private val containerView: FrameLayoutTouchPassthrough?
         get() = view as? FrameLayoutTouchPassthrough
 
@@ -243,11 +263,19 @@ constructor(
         val canScrollQs =
             object : CanScrollQs {
                 override fun forward(): Boolean {
+                    if (viewModel.isBB10Shade) {
+                        return (bb10CanScrollForward && viewModel.isQsFullyExpanded) ||
+                            isCustomizing
+                    }
                     return (scrollState.canScrollForward && viewModel.isQsFullyExpanded) ||
                         isCustomizing
                 }
 
                 override fun backward(): Boolean {
+                    if (viewModel.isBB10Shade) {
+                        return (bb10CanScrollBackward && viewModel.isQsFullyExpanded) ||
+                            isCustomizing
+                    }
                     return (scrollState.canScrollBackward && viewModel.isQsFullyExpanded) ||
                         isCustomizing
                 }
@@ -266,6 +294,14 @@ constructor(
                     viewModel.isEditing &&
                         bottomBarPositionInRoot.contains(IntOffset(x.toInt(), y.toInt()))
                 },
+                isTouchInScrollableArea = { x, y ->
+                    if (viewModel.isBB10Shade && !viewModel.isEditing) {
+                        val bounds = bb10ScrollableGridBoundsInRoot
+                        !bounds.isEmpty && bounds.contains(IntOffset(x.toInt(), y.toInt()))
+                    } else {
+                        true
+                    }
+                },
             )
         frame.addView(
             composeView,
@@ -277,6 +313,204 @@ constructor(
 
     @Composable
     private fun Content(modifier: Modifier = Modifier) {
+        if (viewModel.isBB10Shade) {
+            val context = LocalContext.current
+            val configuration = LocalConfiguration.current
+            val density = LocalDensity.current
+            val isDarkTheme = isSystemInDarkTheme()
+            val dependencies = viewModel.bb10Dependencies
+            val unlockedStatusBarHeightPx =
+                remember(context, configuration.densityDpi, configuration.orientation) {
+                    val fromSysBar = SystemBarUtils.getStatusBarHeight(context)
+                    if (fromSysBar > 0) {
+                        fromSysBar
+                    } else {
+                        context.resources.getDimensionPixelSize(
+                            com.android.internal.R.dimen.status_bar_height
+                        )
+                    }
+                }
+            val dm = context.resources.displayMetrics
+            val lockscreenRow1HeightPx =
+                remember(unlockedStatusBarHeightPx, dm.widthPixels, dm.heightPixels) {
+                    val u = (min(dm.widthPixels, dm.heightPixels) / 1440f).coerceAtLeast(0.5f)
+                    max(unlockedStatusBarHeightPx, (72f * u).roundToInt())
+                }
+            val targetStatusBarBottomPx =
+                if (viewModel.statusBarState == StatusBarState.SHADE) {
+                    unlockedStatusBarHeightPx
+                } else {
+                    lockscreenRow1HeightPx
+                }
+            var rootTopOnScreenPx by remember { mutableIntStateOf(0) }
+            val effectiveTopInsetPx = (targetStatusBarBottomPx - rootTopOnScreenPx).coerceAtLeast(0)
+            val effectiveTopInsetDp = with(density) { effectiveTopInsetPx.toDp() }
+            val openForShadeBar =
+                viewModel.isQsVisibleAndAnyShadeExpanded &&
+                    (viewModel.bb10PanelExpansionFraction > 0.001f || viewModel.isEditing)
+            val panelBgArgb =
+                (if (isDarkTheme) BB10QsDarkPalette.panelBg else BB10QsLightPalette.panelBg)
+                    .toArgb()
+
+            SideEffect {
+                dependencies.updateShadeStatusBarState(
+                    active = openForShadeBar,
+                    isDarkTheme = isDarkTheme,
+                    panelBgArgb = panelBgArgb,
+                )
+            }
+
+            PlatformTheme(isDarkTheme = isDarkTheme) {
+                ProvideShortcutHelperIndication(interactionsConfig = interactionsConfig()) {
+                    LaunchedEffect(viewModel, context.displayId) {
+                        launch {
+                            snapshotFlow {
+                                    Triple(
+                                        viewModel.isQsVisibleAndAnyShadeExpanded &&
+                                            viewModel.bb10PanelExpansionFraction > 0f,
+                                        viewModel.statusBarState,
+                                        viewModel.isEditing,
+                                    )
+                                }
+                                .collect { (open, barState, editing) ->
+                                    val keepRealStatusBar =
+                                        (open || editing) && barState == StatusBarState.SHADE
+                                    dependencies.setShadeStatusBarVisible(
+                                        displayId = context.displayId,
+                                        visible = keepRealStatusBar,
+                                    )
+                                }
+                        }
+                        launch {
+                            snapshotFlow { viewModel.isQsVisibleAndAnyShadeExpanded }
+                                .collect {
+                                    if (!it) {
+                                        viewModel.containerViewModel.editModeViewModel.stopEditing()
+                                    }
+                                }
+                        }
+                        launch {
+                            snapshotFlow { viewModel.isQsFullyExpanded }
+                                .collect {
+                                    if (!it && viewModel.isEditing) {
+                                        viewModel.containerViewModel.editModeViewModel.stopEditing()
+                                    }
+                                }
+                        }
+                    }
+
+                    LaunchedEffect(viewModel, isDarkTheme) {
+                        snapshotFlow {
+                                viewModel.isQsVisibleAndAnyShadeExpanded &&
+                                    (viewModel.bb10PanelExpansionFraction > 0.001f ||
+                                        viewModel.isEditing)
+                            }
+                            .collect { active ->
+                                dependencies.updateShadeStatusBarState(
+                                    active = active,
+                                    isDarkTheme = isDarkTheme,
+                                    panelBgArgb =
+                                        (if (isDarkTheme) BB10QsDarkPalette.panelBg
+                                            else BB10QsLightPalette.panelBg)
+                                            .toArgb(),
+                                )
+                            }
+                    }
+
+                    val lifecycleOwner = LocalLifecycleOwner.current
+                    DisposableEffect(lifecycleOwner, context.displayId) {
+                        val observer = LifecycleEventObserver { _, event ->
+                            if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_DESTROY) {
+                                dependencies.setShadeStatusBarVisible(
+                                    displayId = context.displayId,
+                                    visible = false,
+                                )
+                                dependencies.updateShadeStatusBarState(
+                                    active = false,
+                                    isDarkTheme = true,
+                                    panelBgArgb = AndroidColor.BLACK,
+                                )
+                            }
+                        }
+                        lifecycleOwner.lifecycle.addObserver(observer)
+                        onDispose {
+                            lifecycleOwner.lifecycle.removeObserver(observer)
+                            dependencies.setShadeStatusBarVisible(
+                                displayId = context.displayId,
+                                visible = false,
+                            )
+                            dependencies.updateShadeStatusBarState(
+                                active = false,
+                                isDarkTheme = true,
+                                panelBgArgb = AndroidColor.BLACK,
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier =
+                            modifier
+                                .fillMaxSize()
+                                .onPlaced { coordinates ->
+                                    rootTopOnScreenPx = coordinates.positionOnScreen().y.roundToInt()
+                                }
+                                .layout { measurable, constraints ->
+                                    measurable.measure(constraints).run {
+                                        layout(width, height) {
+                                            if (
+                                                viewModel.isQsVisibleAndAnyShadeExpanded &&
+                                                    (viewModel.bb10PanelExpansionFraction >
+                                                        0.001f || viewModel.isEditing)
+                                            ) {
+                                                place(0, 0)
+                                            }
+                                        }
+                                    }
+                                }
+                    ) {
+                        if (viewModel.isEditing) {
+                            val editBg =
+                                if (isDarkTheme) {
+                                    BB10QsDarkPalette.panelBg
+                                } else {
+                                    BB10QsLightPalette.panelBg
+                                }
+                            Box(
+                                Modifier.fillMaxSize()
+                                    .padding(top = effectiveTopInsetDp)
+                                    .consumeWindowInsets(PaddingValues(top = effectiveTopInsetDp))
+                                    .background(editBg)
+                            ) {
+                                EditModeElement()
+                                Spacer(
+                                    Modifier
+                                        .onLayoutRectChanged {
+                                            bottomBarPositionInRoot = it.boundsInRoot
+                                        }
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .windowInsetsBottomHeight(WindowInsets.systemBars)
+                                )
+                            }
+                        } else {
+                            BB10QuickSettingsPanel(
+                                viewModel = viewModel,
+                                onScrollCapabilityChanged = { forward, backward ->
+                                    bb10CanScrollForward = forward
+                                    bb10CanScrollBackward = backward
+                                },
+                                onScrollableGridBoundsChanged = { bounds ->
+                                    bb10ScrollableGridBoundsInRoot = bounds
+                                },
+                                parentTopOnScreenPx = rootTopOnScreenPx,
+                            )
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         PlatformTheme(isDarkTheme = if (notificationShadeBlur()) isSystemInDarkTheme() else true) {
             ProvideShortcutHelperIndication(interactionsConfig = interactionsConfig()) {
                 Box(
@@ -1192,6 +1426,7 @@ private class FrameLayoutTouchPassthrough(
     private val logBuffer: TableLogBuffer,
     private val backgroundDispatcher: CoroutineDispatcher,
     private val isInBottomReservedArea: (Float, Float) -> Boolean,
+    private val isTouchInScrollableArea: (Float, Float) -> Boolean,
 ) : FrameLayout(context) {
 
     private val lastConfig = Configuration(context.resources.configuration)
@@ -1310,17 +1545,20 @@ private class FrameLayoutTouchPassthrough(
     var downY = 0f
     var downX = 0f
     var preventingIntercept = false
+    var downInScrollableArea = true
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 preventingIntercept = false
-                if (canScrollQs.forward()) {
+                val allowScrollHere = isTouchInScrollableArea(event.x, event.y)
+                downInScrollableArea = allowScrollHere
+                if (allowScrollHere && canScrollQs.forward()) {
                     // If we can scroll down, make sure we're not intercepted by the parent
                     preventingIntercept = true
                     parent?.requestDisallowInterceptTouchEvent(true)
-                } else if (!canScrollQs.backward()) {
+                } else if (!allowScrollHere || !canScrollQs.backward()) {
                     // Don't pass on the touch to the view, because scrolling will unconditionally
                     // disallow interception even if we can't scroll.
                     // if a user can't scroll at all, we should never listen to the touch.
@@ -1349,8 +1587,12 @@ private class FrameLayoutTouchPassthrough(
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 preventingIntercept = false
-                // If we can scroll down, make sure none of our parents intercepts us.
-                if (canScrollQs.forward()) {
+                val allowScrollHere = isTouchInScrollableArea(ev.x, ev.y)
+                downInScrollableArea = allowScrollHere
+                // If we can scroll down inside the scrollable grid, make sure none of our parents
+                // intercepts us. Touches outside the scrollable grid (e.g., bottom grabber or dim
+                // scrim in BB10 QS) always allow parent shade collapse interception.
+                if (allowScrollHere && canScrollQs.forward()) {
                     preventingIntercept = true
                     parent?.requestDisallowInterceptTouchEvent(true)
                 }
@@ -1363,7 +1605,7 @@ private class FrameLayoutTouchPassthrough(
                 val x = ev.x
                 val yDiff = y - downY
                 val xDiff = x - downX
-                val collapsing = yDiff < -touchSlop && !canScrollQs.forward()
+                val collapsing = yDiff < -touchSlop && (!downInScrollableArea || !canScrollQs.forward())
                 val vertical = Math.abs(xDiff) < Math.abs(yDiff)
                 if (collapsing && vertical) {
                     return true
@@ -1422,16 +1664,35 @@ private fun ContentScope.MediaObject(
         Box {
             AndroidView(
                 modifier = modifier,
-                factory = {
-                    mediaHost.hostView.apply {
-                        layoutParams =
+                factory = { ctx ->
+                    FrameLayout(ctx).apply {
+                        val hostView = mediaHost.hostView
+                        (hostView.parent as? ViewGroup)?.removeView(hostView)
+                        addView(
+                            hostView,
                             FrameLayout.LayoutParams(
                                 FrameLayout.LayoutParams.MATCH_PARENT,
                                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                            )
+                            ),
+                        )
+                    }
+                },
+                update = { wrapper ->
+                    val hostView = mediaHost.hostView
+                    if (hostView.parent !== wrapper) {
+                        (hostView.parent as? ViewGroup)?.removeView(hostView)
+                        wrapper.removeAllViews()
+                        wrapper.addView(
+                            hostView,
+                            FrameLayout.LayoutParams(
+                                FrameLayout.LayoutParams.MATCH_PARENT,
+                                FrameLayout.LayoutParams.WRAP_CONTENT,
+                            ),
+                        )
                     }
                 },
                 onReset = {},
+                onRelease = { wrapper -> wrapper.removeAllViews() },
             )
         }
     }

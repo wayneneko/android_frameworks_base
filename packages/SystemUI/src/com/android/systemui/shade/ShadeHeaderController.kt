@@ -51,6 +51,7 @@ import com.android.systemui.Dumpable
 import com.android.systemui.Flags.notificationShadeBlur
 import com.android.systemui.animation.ShadeInterpolation
 import com.android.systemui.battery.BatteryMeterView.MODE_ESTIMATE
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.demomode.DemoMode
 import com.android.systemui.demomode.DemoModeController
@@ -58,6 +59,7 @@ import com.android.systemui.display.dagger.SystemUIDisplaySubcomponent
 import com.android.systemui.dump.DumpManager
 import com.android.systemui.lifecycle.rememberViewModel
 import com.android.systemui.plugins.ActivityStarter
+import com.android.systemui.plugins.statusbar.StatusBarStateController
 import com.android.systemui.qs.ChipVisibilityListener
 import com.android.systemui.qs.HeaderPrivacyIconsController
 import com.android.systemui.res.R
@@ -70,6 +72,7 @@ import com.android.systemui.shade.ShadeViewProviderModule.Companion.SHADE_HEADER
 import com.android.systemui.shade.carrier.ShadeCarrierGroup
 import com.android.systemui.shade.carrier.ShadeCarrierGroupController
 import com.android.systemui.shade.data.repository.ShadeDisplaysRepository
+import com.android.systemui.statusbar.StatusBarState
 import com.android.systemui.statusbar.phone.StatusBarLocation
 import com.android.systemui.statusbar.phone.StatusIconContainer
 import com.android.systemui.statusbar.phone.StatusOverlayHoverListenerFactory
@@ -122,6 +125,8 @@ constructor(
     private val nextAlarmController: NextAlarmController,
     private val activityStarter: ActivityStarter,
     private val statusOverlayHoverListenerFactory: StatusOverlayHoverListenerFactory,
+    private val bb10UiModeRepository: BB10UiModeRepository,
+    private val statusBarStateController: StatusBarStateController,
 ) : ViewController<View>(header), Dumpable {
 
     private val statusBarContentInsetsProvider
@@ -221,6 +226,14 @@ constructor(
     /** Expansion fraction of the QQS/QS shade. This is not the expansion between QQS <-> QS. */
     var shadeExpandedFraction = -1f
         set(value) {
+            if (bb10UiModeRepository.isEnabledNow) {
+                header.alpha = 0f
+                if (qsVisible && field != value) {
+                    field = value
+                }
+                updateVisibility()
+                return
+            }
             if (qsVisible && field != value) {
                 header.alpha = ShadeInterpolation.getContentAlpha(value)
                 field = value
@@ -345,6 +358,24 @@ constructor(
             nextAlarmIntent = nextAlarm?.showIntent
         }
 
+    private val bb10UiModeListener =
+        BB10UiModeRepository.Listener { enabled ->
+            if (enabled) {
+                header.animate().cancel()
+                header.alpha = 0f
+            } else if (qsVisible && !customizing && shadeExpandedFraction >= 0f) {
+                header.alpha = ShadeInterpolation.getContentAlpha(shadeExpandedFraction)
+            }
+            updateVisibility()
+        }
+
+    private val statusBarStateListener =
+        object : StatusBarStateController.StateListener {
+            override fun onStateChanged(newState: Int) {
+                updateVisibility()
+            }
+        }
+
     override fun onInit() {
         variableDateViewControllerFactory.create(date as VariableDateView).init()
 
@@ -375,6 +406,7 @@ constructor(
             shadeCarrierGroupControllerBuilder.setShadeCarrierGroup(mShadeCarrierGroup).build()
 
         privacyIconsController.onParentVisible()
+        updateVisibility()
     }
 
     private fun getBgColor() =
@@ -434,6 +466,8 @@ constructor(
         demoModeController.addCallback(demoModeReceiver)
         statusBarIconController.addIconGroup(iconManager)
         nextAlarmController.addCallback(nextAlarmCallback)
+        bb10UiModeRepository.addListener(bb10UiModeListener)
+        statusBarStateController.addCallback(statusBarStateListener)
         systemIconsHoverContainer.setOnHoverListener(
             statusOverlayHoverListenerFactory.createListener(systemIconsHoverContainer)
         )
@@ -447,6 +481,8 @@ constructor(
         demoModeController.removeCallback(demoModeReceiver)
         statusBarIconController.removeIconGroup(iconManager)
         nextAlarmController.removeCallback(nextAlarmCallback)
+        bb10UiModeRepository.removeListener(bb10UiModeListener)
+        statusBarStateController.removeCallback(statusBarStateListener)
         systemIconsHoverContainer.setOnHoverListener(null)
     }
 
@@ -458,6 +494,13 @@ constructor(
     }
 
     fun startCustomizingAnimation(show: Boolean, duration: Long) {
+        if (bb10UiModeRepository.isEnabledNow) {
+            header.animate().cancel()
+            customizing = show
+            header.alpha = 0f
+            updateVisibility()
+            return
+        }
         header
             .animate()
             .setDuration(duration)
@@ -584,8 +627,9 @@ constructor(
      * be visible any time the QQS/QS shade is open.
      */
     private fun updateVisibility() {
+        val hideForBB10 = bb10UiModeRepository.isEnabledNow
         val visibility =
-            if (qsDisabled) {
+            if (qsDisabled || hideForBB10) {
                 View.GONE
             } else if (qsVisible && !customizing) {
                 View.VISIBLE
