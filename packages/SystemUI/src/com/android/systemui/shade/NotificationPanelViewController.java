@@ -102,6 +102,8 @@ import com.android.systemui.DejankUtils;
 import com.android.systemui.Dumpable;
 import com.android.systemui.Flags;
 import com.android.systemui.Gefingerpoken;
+import com.android.systemui.bb10.BB10UiModeRepository;
+import com.android.systemui.bb10.lockscreen.BB10LockscreenViewController;
 import com.android.systemui.bouncer.domain.interactor.AlternateBouncerInteractor;
 import com.android.systemui.brightness.data.repository.BrightnessMirrorShowingRepository;
 import com.android.systemui.brightness.domain.interactor.BrightnessMirrorShowingInteractor;
@@ -585,6 +587,13 @@ public final class NotificationPanelViewController implements
     @Nullable
     private RenderEffect mBlurRenderEffect = null;
 
+    private final BB10UiModeRepository mBB10UiModeRepository;
+    private boolean mBB10HiddenNotificationStack = false;
+    private final BB10UiModeRepository.Listener mBB10UiModeListener = enabled -> {
+        updateBB10NotificationStackVisibility();
+        updateResources();
+    };
+
     @Inject
     public NotificationPanelViewController(NotificationPanelView view,
             @Main Handler handler,
@@ -665,7 +674,9 @@ public final class NotificationPanelViewController implements
             BlurConfig blurConfig,
             Lazy<ShadeDisplaysRepository> shadeDisplaysRepository,
             WindowRootViewBlurInteractor windowRootViewBlurInteractor,
-            Context context) {
+            Context context,
+            BB10UiModeRepository bb10UiModeRepository) {
+        mBB10UiModeRepository = bb10UiModeRepository;
         mBlurConfig = blurConfig;
         mWindowRootViewBlurInteractor = windowRootViewBlurInteractor;
         SceneContainerFlag.assertInLegacyMode();
@@ -755,8 +766,8 @@ public final class NotificationPanelViewController implements
         mFragmentService = fragmentService;
         mStatusBarService = statusBarService;
         mSplitShadeStateController = splitShadeStateController;
-        mSplitShadeEnabled =
-                mSplitShadeStateController.shouldUseSplitNotificationShade(mResources);
+        mSplitShadeEnabled = !mBB10UiModeRepository.isEnabledNow()
+                && mSplitShadeStateController.shouldUseSplitNotificationShade(mResources);
         mView.setWillNotDraw(!DEBUG_DRAWABLE);
         mShadeHeaderController = shadeHeaderController;
         mAnimateBack = predictiveBackAnimateShade();
@@ -1048,8 +1059,8 @@ public final class NotificationPanelViewController implements
     public void updateResources() {
         try {
             Trace.beginSection("NSSLC#updateResources");
-            final boolean newSplitShadeEnabled =
-                    mSplitShadeStateController.shouldUseSplitNotificationShade(mResources);
+            final boolean newSplitShadeEnabled = !mBB10UiModeRepository.isEnabledNow()
+                    && mSplitShadeStateController.shouldUseSplitNotificationShade(mResources);
             final boolean splitShadeChanged = mSplitShadeEnabled != newSplitShadeEnabled;
             mSplitShadeEnabled = newSplitShadeEnabled;
             mQsController.updateResources();
@@ -1390,6 +1401,10 @@ public final class NotificationPanelViewController implements
 
     @Override
     public void expandToNotifications() {
+        if (mBB10UiModeRepository.isEnabledNow()) {
+            expandToQs();
+            return;
+        }
         if (mSplitShadeEnabled && (isShadeFullyExpanded() || isExpandingOrCollapsing())) {
             return;
         }
@@ -1900,10 +1915,12 @@ public final class NotificationPanelViewController implements
         }
         boolean goingBetweenClosedShadeAndExpandedQs =
                 mQsController.isGoingBetweenClosedShadeAndExpandedQs();
-        // in split shade we react when HUN is visible only if shade height is over HUN start
-        // height - which means user is swiping down. Otherwise shade QS will either not show at all
-        // with HUN movement or it will blink when touching HUN initially
-        boolean qsShouldExpandWithHeadsUp = !mSplitShadeEnabled
+        boolean isBB10UnlockedShade = mBarState == StatusBarState.SHADE
+                && mBB10UiModeRepository.isEnabledNow();
+        // in split shade and BB10 unlocked shade we react when HUN is visible only if shade height
+        // is over HUN start height - which means user is swiping down. Otherwise shade QS will
+        // either not show at all with HUN movement or it will blink when touching HUN initially
+        boolean qsShouldExpandWithHeadsUp = !(mSplitShadeEnabled || isBB10UnlockedShade)
                 || (!mHeadsUpManager.isTrackingHeadsUp().getValue()
                 || expandedHeight > mHeadsUpStartHeight);
         if (goingBetweenClosedShadeAndExpandedQs && qsShouldExpandWithHeadsUp) {
@@ -1913,6 +1930,10 @@ public final class NotificationPanelViewController implements
             } else if (isKeyguardShowing()) {
                 // On Keyguard, interpolate the QS expansion linearly to the panel expansion
                 qsExpansionFraction = expandedHeight / (getMaxPanelHeight());
+            } else if (mBarState == StatusBarState.SHADE && mBB10UiModeRepository.isEnabledNow()) {
+                // In BB10 unlocked shade, single-stage pull expands QS 1:1 with panel height.
+                int maxPanelHeight = getMaxPanelHeight();
+                qsExpansionFraction = maxPanelHeight > 0 ? expandedHeight / maxPanelHeight : 1f;
             } else {
                 // In Shade, interpolate linearly such that QS is closed whenever panel height is
                 // minimum QS expansion + minStackHeight
@@ -1932,6 +1953,7 @@ public final class NotificationPanelViewController implements
         updateExpandedHeight(expandedHeight);
         updateHeader();
         updatePanelExpanded();
+        updateBB10NotificationStackVisibility();
         updateGestureExclusionRect();
         if (DEBUG_DRAWABLE) {
             mView.invalidate();
@@ -1993,6 +2015,7 @@ public final class NotificationPanelViewController implements
             mKeyguardStatusBarViewController.updateViewState();
         }
         mQsController.updateExpansion();
+        notifyBB10LockscreenQsExpansion();
     }
 
     private void onExpandingFinished() {
@@ -2032,6 +2055,7 @@ public final class NotificationPanelViewController implements
         mQsController.setTwoFingerExpandPossible(false);
         mShadeHeadsUpTracker.updateTrackingHeadsUp(null, "NPVC.onExpandingFinished");
         mExpandingFromHeadsUp = false;
+        updateBB10NotificationStackVisibility();
         setPanelScrimMinFraction(0.0f);
         // Reset status bar alpha so alpha can be calculated upon updating view state.
         setKeyguardStatusBarAlpha(-1f);
@@ -2106,6 +2130,9 @@ public final class NotificationPanelViewController implements
     }
 
     private void falsingAdditionalTapRequired() {
+        if (mBB10UiModeRepository.isEnabledNow()) {
+            return;
+        }
         if (mStatusBarStateController.getState() == StatusBarState.SHADE_LOCKED) {
             mTapAgainViewController.show();
         } else {
@@ -2203,6 +2230,9 @@ public final class NotificationPanelViewController implements
     }
 
     private void onMiddleClicked(float x, float y) {
+        if (mBarState == KEYGUARD && mBB10UiModeRepository.isEnabledNow()) {
+            return;
+        }
         switch (mBarState) {
             case KEYGUARD:
                 if (!mDozingOnDown) {
@@ -3278,6 +3308,69 @@ public final class NotificationPanelViewController implements
     /** Update the visibility of {@link NotificationPanelView} if necessary. */
     private void updateVisibility() {
         mView.setVisibility(shouldPanelBeVisible() ? VISIBLE : INVISIBLE);
+        updateBB10NotificationStackVisibility();
+    }
+
+    private boolean shouldHideNotificationStackForBB10() {
+        return mBB10UiModeRepository.isEnabledNow()
+                && (mBarState == StatusBarState.SHADE
+                || mBarState == StatusBarState.KEYGUARD
+                || mBarState == StatusBarState.SHADE_LOCKED);
+    }
+
+    private void updateBB10NativeKeyguardOverlaysVisibility() {
+        boolean bb10 = mBB10UiModeRepository.isEnabledNow();
+        View longPressView = mView.findViewById(R.id.keyguard_long_press);
+        if (longPressView != null) {
+            int targetVis = bb10 ? View.GONE : View.VISIBLE;
+            if (longPressView.getVisibility() != targetVis) {
+                longPressView.setVisibility(targetVis);
+            }
+        }
+        if (bb10) {
+            View tapAgain = mView.findViewById(R.id.shade_falsing_tap_again);
+            if (tapAgain != null && tapAgain.getVisibility() != View.GONE) {
+                tapAgain.setVisibility(View.GONE);
+            }
+            View settingsButton = mView.findViewById(R.id.keyguard_settings_button);
+            if (settingsButton != null && settingsButton.getVisibility() != View.GONE) {
+                settingsButton.setVisibility(View.GONE);
+            }
+            View chargingButton = mView.findViewById(R.id.keyguard_charging_button);
+            if (chargingButton != null && chargingButton.getVisibility() != View.GONE) {
+                chargingButton.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private void notifyBB10LockscreenQsExpansion() {
+        BB10LockscreenViewController controller =
+                BB10LockscreenViewController.getInstanceOrNull();
+        if (controller != null) {
+            controller.onQsExpansionChanged(mQsController.computeExpansionFraction());
+        }
+    }
+
+    private void updateBB10NotificationStackVisibility() {
+        updateBB10NativeKeyguardOverlaysVisibility();
+        boolean hideStack = shouldHideNotificationStackForBB10();
+        NotificationStackScrollLayout nssl = mNotificationStackScrollLayoutController.getView();
+        if (nssl == null) {
+            mBB10HiddenNotificationStack = false;
+            return;
+        }
+        if (hideStack) {
+            if (nssl.getVisibility() != View.INVISIBLE) {
+                nssl.setVisibility(View.INVISIBLE);
+            }
+            if (nssl.getAlpha() != 0f) {
+                nssl.setAlpha(0f);
+            }
+        } else if (mBB10HiddenNotificationStack) {
+            nssl.setVisibility(View.VISIBLE);
+            nssl.setAlpha(1f);
+        }
+        mBB10HiddenNotificationStack = hideStack;
     }
 
 
@@ -3380,6 +3473,10 @@ public final class NotificationPanelViewController implements
         return mExpandingFromHeadsUp;
     }
 
+    boolean isTrackingHeadsUp() {
+        return mHeadsUpManager != null && mHeadsUpManager.isTrackingHeadsUp().getValue();
+    }
+
     /**
      * We don't always want to close QS when requested as shade might be in a different state
      * already e.g. when going from collapse to expand very quickly. In that case StatusBar
@@ -3405,6 +3502,7 @@ public final class NotificationPanelViewController implements
     void onQsExpansionChanged() {
         updateExpandedHeightToMaxHeight();
         updateSystemUiStateFlags();
+        notifyBB10LockscreenQsExpansion();
         NavigationBarView navigationBarView =
                 mNavigationBarController.getNavigationBarView(mDisplayId);
         if (navigationBarView != null) {
@@ -3416,6 +3514,7 @@ public final class NotificationPanelViewController implements
     void onQsSetExpansionHeightCalled(boolean qsFullyExpanded) {
         requestScrollerTopPaddingUpdate();
         mKeyguardStatusBarViewController.updateViewState();
+        notifyBB10LockscreenQsExpansion();
         int barState = getBarState();
         if (barState == SHADE_LOCKED || barState == KEYGUARD) {
             positionClockAndNotifications();
@@ -3425,7 +3524,8 @@ public final class NotificationPanelViewController implements
             mView.getRootView().setAccessibilityPaneTitle(determineAccessibilityPaneTitle());
         }
 
-        if (!mFalsingManager.isUnlockingDisabled() && qsFullyExpanded
+        if (!mBB10UiModeRepository.isEnabledNow()
+                && !mFalsingManager.isUnlockingDisabled() && qsFullyExpanded
                 && mFalsingCollector.shouldEnforceBouncer()) {
             mActivityStarter.executeRunnableDismissingKeyguard(null, null,
                     false, true, false);
@@ -3573,7 +3673,8 @@ public final class NotificationPanelViewController implements
 
             boolean fromShadeToKeyguard = statusBarState == KEYGUARD
                     && (oldState == SHADE || oldState == SHADE_LOCKED);
-            if (mSplitShadeEnabled && fromShadeToKeyguard) {
+            if ((mSplitShadeEnabled || mBB10UiModeRepository.isEnabledNow())
+                    && fromShadeToKeyguard) {
                 // user can go to keyguard from different shade states and closing animation
                 // may not fully run - we always want to make sure we close QS when that happens
                 // as we never need QS open in fresh keyguard state
@@ -3620,6 +3721,9 @@ public final class NotificationPanelViewController implements
                             keyguardShowing ? View.VISIBLE : View.INVISIBLE);
                 }
                 if (keyguardShowing && oldState != mBarState) {
+                    if (mBB10UiModeRepository.isEnabledNow()) {
+                        mQsController.closeQs();
+                    }
                     mQsController.hideQsImmediately();
                 }
             }
@@ -3630,6 +3734,8 @@ public final class NotificationPanelViewController implements
             // The update needs to happen after the headerSlide in above, otherwise the translation
             // would reset
             mQsController.updateQsState();
+            updateBB10NotificationStackVisibility();
+            notifyBB10LockscreenQsExpansion();
         }
 
         @Override
@@ -3690,6 +3796,8 @@ public final class NotificationPanelViewController implements
             // force a call to onThemeChanged
             mConfigurationListener.onThemeChanged();
             mFalsingManager.addTapListener(mFalsingTapListener);
+            mBB10UiModeRepository.addListener(mBB10UiModeListener);
+            updateBB10NotificationStackVisibility();
             mKeyguardIndicationController.init();
         }
 
@@ -3701,6 +3809,7 @@ public final class NotificationPanelViewController implements
             mStatusBarStateController.removeCallback(mStatusBarStateListener);
             mConfigurationController.removeCallback(mConfigurationListener);
             mFalsingManager.removeTapListener(mFalsingTapListener);
+            mBB10UiModeRepository.removeListener(mBB10UiModeListener);
         }
     }
 
@@ -3773,7 +3882,8 @@ public final class NotificationPanelViewController implements
             // we need to ignore it on keyguard as this is a false alarm - transition from unlocked
             // to locked will trigger this event and we're not actually in the process of opening
             // the shade, lockscreen is just always expanded
-            if (mSplitShadeEnabled && !isKeyguardShowing()) {
+            if ((mSplitShadeEnabled || mBB10UiModeRepository.isEnabledNow())
+                    && !isKeyguardShowing()) {
                 mQsController.setExpandImmediate(true);
             }
             if (mOpenCloseListener != null) {
@@ -3990,6 +4100,10 @@ public final class NotificationPanelViewController implements
             if (!mUseExternalTouch) {
                 if (isLockedShadeHomeGestureEvent(event)) {
                     mShadeLog.d("onTouch: down motion event in home gesture area");
+                } else if (mStatusBarStateController.getState() == StatusBarState.KEYGUARD
+                        && mBB10UiModeRepository.isEnabledNow()
+                        && !mQsController.getExpanded()) {
+                    return false;
                 } else {
                     mShadeLog.d("onTouch: external touch handling disabled");
                     // Consume touches below notifications on keyguard to allow for expansion
@@ -4030,7 +4144,9 @@ public final class NotificationPanelViewController implements
                 return false;
             }
 
-            if (mDoubleTapToSleepEnabled && !mPulsing && !mDozing) {
+            if (mDoubleTapToSleepEnabled && !mPulsing && !mDozing
+                    && !(mBB10UiModeRepository.isEnabledNow()
+                    && mStatusBarStateController.getState() == StatusBarState.KEYGUARD)) {
                 mDoubleTapGesture.onTouchEvent(event);
             }
 

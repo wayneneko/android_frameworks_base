@@ -43,6 +43,8 @@ import com.android.keyguard.EmergencyButtonController.EmergencyButtonCallback;
 import com.android.keyguard.KeyguardSecurityModel.SecurityMode;
 import com.android.systemui.Flags;
 import com.android.systemui.authentication.shared.model.AuthenticationMethodModel;
+import com.android.systemui.bb10.BB10UiModeRepository;
+import com.android.systemui.bb10.bouncer.BB10BouncerStyler;
 import com.android.systemui.bouncer.shared.model.BouncerMessageStrings;
 import com.android.systemui.bouncer.shared.model.LockoutMessageModel;
 import com.android.systemui.bouncer.ui.helper.BouncerHapticPlayer;
@@ -78,6 +80,8 @@ public class KeyguardPatternViewController
     private LockPatternView mLockPatternView;
     private CountDownTimer mCountdownTimer;
     private AsyncTask<?, ?, ?> mPendingLockCheck;
+    private final BB10UiModeRepository.Listener mBB10ModeListener =
+            enabled -> BB10BouncerStyler.applyToPatternBouncer(mView, mLockPatternView);
     private static final String TAG = "KeyguardPatternViewController";
 
     private EmergencyButtonCallback mEmergencyButtonCallback = new EmergencyButtonCallback() {
@@ -310,11 +314,20 @@ public class KeyguardPatternViewController
             handleAttemptLockout(lockoutEndTime);
         }
         mLockPatternView.setExternalHapticsPlayer(mExternalHapticsPlayer);
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null) {
+            bb10Repo.addListener(mBB10ModeListener);
+        }
+        BB10BouncerStyler.applyToPatternBouncer(mView, mLockPatternView);
     }
 
     @Override
     protected void onViewDetached() {
         super.onViewDetached();
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null) {
+            bb10Repo.removeListener(mBB10ModeListener);
+        }
         mLockPatternView.setOnPatternListener(null);
         mLockPatternView.setOnTouchListener(null);
         mEmergencyButtonController.setEmergencyButtonCallback(null);
@@ -334,6 +347,7 @@ public class KeyguardPatternViewController
         mLockPatternView.enableInput();
         mLockPatternView.setEnabled(true);
         mLockPatternView.clearPattern();
+        BB10BouncerStyler.applyToPatternBouncer(mView, mLockPatternView);
 
         displayDefaultSecurityMessage();
     }
@@ -341,6 +355,7 @@ public class KeyguardPatternViewController
     @Override
     public void onResume(int reason) {
         super.onResume(reason);
+        BB10BouncerStyler.applyToPatternBouncer(mView, mLockPatternView);
     }
 
     @Override

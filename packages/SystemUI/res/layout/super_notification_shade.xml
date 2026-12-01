@@ -47,6 +47,13 @@
         sysui:ignoreRightInset="true"
     />
 
+    <com.android.systemui.bb10.lockscreen.BB10LockscreenContainerView
+        android:id="@+id/bb10_lockscreen_container"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone"
+        sysui:ignoreRightInset="true" />
+
     <include layout="@layout/status_bar_expanded"
              android:layout_width="match_parent"
              android:layout_height="match_parent"

@@ -35,6 +35,8 @@ import com.android.keyguard.AuthKeyguardMessageArea;
 import com.android.keyguard.KeyguardUnfoldTransition;
 import com.android.systemui.Dumpable;
 import com.android.systemui.animation.ActivityTransitionAnimator;
+import com.android.systemui.bb10.BB10UiModeRepository;
+import com.android.systemui.bb10.lockscreen.BB10LockscreenViewController;
 import com.android.systemui.bouncer.domain.interactor.AlternateBouncerInteractor;
 import com.android.systemui.bouncer.domain.interactor.PrimaryBouncerInteractor;
 import com.android.systemui.bouncer.ui.binder.BouncerViewBinder;
@@ -156,6 +158,8 @@ public class NotificationShadeWindowViewController implements Dumpable {
     private final ShadeExpansionStateManager mShadeExpansionStateManager;
 
     private ViewGroup mBouncerParentView;
+    private View mKeyguardMessageAreaContainer;
+    private boolean mCommunalHubViewAdded = false;
     /**
      * If {@code true}, an external touch sent in {@link #handleExternalTouch(MotionEvent)} has been
      * intercepted and all future touch events for the gesture should be processed by this view.
@@ -278,6 +282,23 @@ public class NotificationShadeWindowViewController implements Dumpable {
         collectFlow(mView,
                 brightnessMirrorShowingInteractor.isShowing(),
                 this::setBrightnessMirrorShowingForDepth);
+        mKeyguardMessageAreaContainer = mView.findViewById(R.id.keyguard_message_area_container);
+        collectFlow(
+                mView,
+                mPrimaryBouncerInteractor.isShowing(),
+                showing -> updateBB10KeyguardMessageAreaVisibility());
+        collectFlow(
+                mView,
+                mAlternateBouncerInteractor.isVisible(),
+                visible -> updateBB10KeyguardMessageAreaVisibility());
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null) {
+            collectFlow(
+                    mView,
+                    bb10Repo.isBB10UiEnabled(),
+                    enabled -> updateBB10KeyguardMessageAreaVisibility());
+        }
+        updateBB10KeyguardMessageAreaVisibility();
 
         var keyguardUnfoldTransition = unfoldComponent.map(
                 SysUIUnfoldComponent::getKeyguardUnfoldTransition);
@@ -301,6 +322,36 @@ public class NotificationShadeWindowViewController implements Dumpable {
                 false);
 
         dumpManager.registerDumpable(this);
+    }
+
+    private static boolean isBB10UiModeEnabled() {
+        BB10UiModeRepository repo = BB10UiModeRepository.getInstanceOrNull();
+        return repo != null && repo.isEnabledNow();
+    }
+
+    private static boolean isTouchKeyboardEvent(MotionEvent ev) {
+        if (ev == null) {
+            return false;
+        }
+        android.view.InputDevice device = ev.getDevice();
+        return device != null && "touch_kbd".equals(device.getName());
+    }
+
+    private void updateBB10KeyguardMessageAreaVisibility() {
+        if (mKeyguardMessageAreaContainer == null) {
+            mKeyguardMessageAreaContainer =
+                    mView.findViewById(R.id.keyguard_message_area_container);
+        }
+        if (mKeyguardMessageAreaContainer == null) {
+            return;
+        }
+        boolean hideForBB10 = isBB10UiModeEnabled()
+                && !mPrimaryBouncerInteractor.isBouncerShowing()
+                && !mAlternateBouncerInteractor.isVisibleState();
+        int targetVis = hideForBB10 ? View.INVISIBLE : View.VISIBLE;
+        if (mKeyguardMessageAreaContainer.getVisibility() != targetVis) {
+            mKeyguardMessageAreaContainer.setVisibility(targetVis);
+        }
     }
 
     private void bindWindowRootView(WindowRootViewModel.Factory windowRootViewModelFactory,
@@ -391,6 +442,9 @@ public class NotificationShadeWindowViewController implements Dumpable {
         mView.setWindowRootViewKeyEventHandler(mWindowRootViewKeyEventHandler);
         mView.setInteractionEventHandler(new NotificationShadeWindowView.InteractionEventHandler() {
             boolean mLastInterceptWasDragDownHelper = false;
+            boolean mLastInterceptWasBB10Lockscreen = false;
+            boolean mDownInBB10TopQsStrip = false;
+            boolean mIgnoringTouchKeyboardGesture = false;
 
             @Override
             public Boolean handleDispatchTouchEvent(MotionEvent ev) {
@@ -404,6 +458,23 @@ public class NotificationShadeWindowViewController implements Dumpable {
                 boolean isUp = ev.getActionMasked() == MotionEvent.ACTION_UP;
                 boolean isCancel = ev.getActionMasked() == MotionEvent.ACTION_CANCEL;
 
+                final int currentBarState = mStatusBarStateController.getState();
+                final boolean keyguardOrBouncerActive =
+                        currentBarState == KEYGUARD
+                                || currentBarState
+                                        == com.android.systemui.statusbar.StatusBarState.SHADE_LOCKED
+                                || mPrimaryBouncerInteractor.isBouncerShowing()
+                                || mAlternateBouncerInteractor.isVisibleState();
+                if (isTouchKeyboardEvent(ev)
+                        && (keyguardOrBouncerActive || mIgnoringTouchKeyboardGesture)) {
+                    if (isDown) {
+                        mIgnoringTouchKeyboardGesture = true;
+                    } else if (isUp || isCancel) {
+                        mIgnoringTouchKeyboardGesture = false;
+                    }
+                    return true;
+                }
+
                 boolean expandingBelowNotch = mExpandingBelowNotch;
                 if (isUp || isCancel) {
                     mExpandingBelowNotch = false;
@@ -412,6 +483,11 @@ public class NotificationShadeWindowViewController implements Dumpable {
                 // Reset manual touch dispatch state here but make sure the UP/CANCEL event still
                 // gets delivered.
                 if (!isCancel && mService.shouldIgnoreTouch()) {
+                    if (isUp) {
+                        mTouchActive = false;
+                        mDownEvent = null;
+                        mIsTrackingBarGesture = false;
+                    }
                     return logDownOrFalseResultDispatch(ev, "touch ignored by CS", false);
                 }
 
@@ -448,8 +524,40 @@ public class NotificationShadeWindowViewController implements Dumpable {
                     return logDownOrFalseResultDispatch(ev, "occlusion transition running", false);
                 }
 
-                mFalsingCollector.onTouchEvent(ev);
-                mQQSGestureHandler.onTouchEvent(ev);
+                final BB10LockscreenViewController bb10Ls =
+                        BB10LockscreenViewController.getInstanceOrNull();
+                if (isDown) {
+                    if (bb10Ls != null) {
+                        bb10Ls.onShadeWindowTouchDown(ev);
+                    }
+                    mDownInBB10TopQsStrip =
+                            bb10Ls != null
+                                    && bb10Ls.isLockscreenActiveNow()
+                                    && !mQuickSettingsController.getExpanded()
+                                    && !bb10Ls.isCurtainTrackingTouchNow()
+                                    && mQuickSettingsController.shouldQuickSettingsIntercept(
+                                            ev.getX(), ev.getY(), 0, ev);
+                }
+                final boolean bb10LockscreenTouch =
+                        bb10Ls != null
+                                && bb10Ls.isLockscreenActiveNow()
+                                && !mQuickSettingsController.getExpanded()
+                                && !mDownInBB10TopQsStrip;
+                if (bb10LockscreenTouch) {
+                    // BB10LockscreenViewController enforces its own explicit curtain/camera gesture
+                    // thresholds and does not report classifications to BrightLineFalsingManager.
+                    // Avoiding FalsingCollector on non-QS BB10 lockscreen touches prevents
+                    // unclassified-gesture penalties from crossing FALSE_BELIEF_THRESHOLD (0.9) and
+                    // resetting/hiding the Primary Bouncer ~14ms after swipe-up release, while
+                    // keeping normal FalsingCollector active for top-strip QS pull-downs and
+                    // expanded Lockscreen QS tile taps.
+                    mFalsingCollector.avoidGesture();
+                } else {
+                    mFalsingCollector.onTouchEvent(ev);
+                    if (!isBB10UiModeEnabled() || !mQuickSettingsController.getExpanded()) {
+                        mQQSGestureHandler.onTouchEvent(ev);
+                    }
+                }
                 // Pass touch events to the pulsing gesture listener only if it's dozing,
                 // otherwise lockscreen DT2S and AOD DT2W will conflict.
                 if (!SceneContainerFlag.isEnabled() && mStatusBarStateController.isDozing()) {
@@ -460,6 +568,7 @@ public class NotificationShadeWindowViewController implements Dumpable {
                         // External touches are never intended to go the hub, only for opening the
                         // shade.
                         && !mHandlingExternalTouch
+                        && !isBB10UiModeEnabled()
                         && mGlanceableHubContainerController.onTouchEvent(ev)) {
                     // GlanceableHubContainerController is only used pre-flexiglass.
                     return logDownOrFalseResultDispatch(ev,
@@ -544,6 +653,10 @@ public class NotificationShadeWindowViewController implements Dumpable {
 
             private boolean shouldInterceptTouchEventInternal(MotionEvent ev) {
                 mLastInterceptWasDragDownHelper = false;
+                final int action = ev.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    mLastInterceptWasBB10Lockscreen = false;
+                }
                 // When the device starts dozing, there's a delay before the device's display state
                 // changes from ON => DOZE to allow for the light reveal animation to run at
                 // a higher refresh rate and to delay visual changes (ie: display blink) when
@@ -569,6 +682,37 @@ public class NotificationShadeWindowViewController implements Dumpable {
 
                 boolean bouncerShowing = mPrimaryBouncerInteractor.isBouncerShowing()
                             || mAlternateBouncerInteractor.isVisibleState();
+                if (!bouncerShowing && !mStatusBarStateController.isDozing()) {
+                    final int state = mStatusBarStateController.getState();
+                    final BB10LockscreenViewController bb10Ls =
+                            BB10LockscreenViewController.getInstanceOrNull();
+                    final boolean bb10LockscreenActive =
+                            (state == KEYGUARD
+                                    || state == com.android.systemui.statusbar.StatusBarState.SHADE_LOCKED)
+                                    && bb10Ls != null
+                                    && bb10Ls.isLockscreenActiveNow();
+                    if (bb10LockscreenActive && !mQuickSettingsController.getExpanded()) {
+                        if (action == MotionEvent.ACTION_DOWN) {
+                            bb10Ls.onQsExpansionChanged(0f);
+                        }
+                        if (action == MotionEvent.ACTION_DOWN
+                                && !bb10Ls.isCurtainTrackingTouchNow()
+                                && mQuickSettingsController.shouldQuickSettingsIntercept(
+                                        ev.getX(), ev.getY(), 0, ev)) {
+                            mDownInBB10TopQsStrip = true;
+                            mShadeLogger.d("NSWVC: BB10 QS intercepted");
+                            return true;
+                        }
+                        if (mDownInBB10TopQsStrip) {
+                            return true;
+                        }
+                        if (bb10Ls.shouldInterceptShadeWindowTouch(ev)) {
+                            mLastInterceptWasBB10Lockscreen = true;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
                 if (mPanelExpansionInteractor.isFullyExpanded()
                         && !bouncerShowing
                         && !mStatusBarStateController.isDozing()) {
@@ -621,6 +765,31 @@ public class NotificationShadeWindowViewController implements Dumpable {
                 if (mStatusBarStateController.isDozing()) {
                     handled = !mDozeServiceHost.isPulsing();
                 }
+                if (mLastInterceptWasBB10Lockscreen) {
+                    BB10LockscreenViewController bb10Ls =
+                            BB10LockscreenViewController.getInstanceOrNull();
+                    if (bb10Ls != null && bb10Ls.handleShadeWindowTouch(ev)) {
+                        handled = true;
+                    }
+                    if (ev.getActionMasked() == MotionEvent.ACTION_UP
+                            || ev.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                        mLastInterceptWasBB10Lockscreen = false;
+                    }
+                    return true;
+                }
+                if (!handled
+                        && (mStatusBarStateController.getState() == KEYGUARD
+                                || mStatusBarStateController.getState()
+                                        == com.android.systemui.statusbar.StatusBarState.SHADE_LOCKED)
+                        && !mQuickSettingsController.getExpanded()
+                        && !mDownInBB10TopQsStrip) {
+                    BB10LockscreenViewController bb10Ls =
+                            BB10LockscreenViewController.getInstanceOrNull();
+                    if (bb10Ls != null && bb10Ls.isLockscreenActiveNow()) {
+                        bb10Ls.handleShadeWindowTouch(ev);
+                        return true;
+                    }
+                }
                 if (mLastInterceptWasDragDownHelper && (mDragDownHelper.isDraggingDown())) {
                     // we still want to finish our drag down gesture when locking the screen
                     handled |= mDragDownHelper.onTouchEvent(ev) || handled;
@@ -659,18 +828,36 @@ public class NotificationShadeWindowViewController implements Dumpable {
             // GlanceableHubContainerController is only used pre-flexiglass.
             return;
         }
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        Flow<Boolean> communalAvailable =
+                bb10Repo != null
+                        ? combineFlows(
+                                mGlanceableHubContainerController.communalAvailable(),
+                                bb10Repo.isBB10UiEnabled(),
+                                (available, bb10Enabled) -> available && !bb10Enabled)
+                        : mGlanceableHubContainerController.communalAvailable();
         collectFlow(
                 mView,
-                mGlanceableHubContainerController.communalAvailable(),
+                communalAvailable,
                 isEnabled -> {
-                    if (isEnabled) {
-                        View communalPlaceholder = mView.findViewById(R.id.communal_ui_stub);
-                        int index = mView.indexOfChild(communalPlaceholder);
-                        mView.addView(
-                                mGlanceableHubContainerController.initView(mView.getContext()),
-                                index);
-                    } else {
+                    boolean shouldShow = isEnabled && !isBB10UiModeEnabled();
+                    if (shouldShow) {
+                        if (!mCommunalHubViewAdded) {
+                            View communalPlaceholder = mView.findViewById(R.id.communal_ui_stub);
+                            if (communalPlaceholder != null) {
+                                int index = mView.indexOfChild(communalPlaceholder);
+                                if (index >= 0) {
+                                    mView.addView(
+                                            mGlanceableHubContainerController.initView(
+                                                    mView.getContext()),
+                                            index);
+                                    mCommunalHubViewAdded = true;
+                                }
+                            }
+                        }
+                    } else if (mCommunalHubViewAdded) {
                         mGlanceableHubContainerController.disposeView();
+                        mCommunalHubViewAdded = false;
                     }
                 }
         );
