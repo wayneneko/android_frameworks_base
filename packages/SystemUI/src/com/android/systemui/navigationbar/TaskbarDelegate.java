@@ -69,6 +69,7 @@ import com.android.internal.view.AppearanceRegion;
 import com.android.app.displaylib.PerDisplayRepository;
 import com.android.systemui.Dumpable;
 import com.android.systemui.LauncherProxyService;
+import com.android.systemui.bb10.BB10UiModeRepository;
 import com.android.systemui.dagger.SysUISingleton;
 import com.android.systemui.dagger.qualifiers.Background;
 import com.android.systemui.dagger.qualifiers.Main;
@@ -790,6 +791,10 @@ public class TaskbarDelegate implements CommandQueue.Callbacks,
     }
 
     private boolean allowSystemGestureIgnoringBarVisibility() {
+        final BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null && bb10Repo.isEnabledNow()) {
+            return true;
+        }
         return mBehavior != BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE;
     }
 

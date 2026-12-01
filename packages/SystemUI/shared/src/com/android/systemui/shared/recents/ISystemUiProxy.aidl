@@ -212,5 +212,11 @@ interface ISystemUiProxy {
      */
     oneway void onSleepEvent(in MotionEvent event) = 63;
 
-    // Next id = 64
+    /**
+     * Notifies SystemUI of a BB10 bottom-edge peek status bar state change.
+     */
+    oneway void onBB10PeekStateChanged(boolean showBatteryPercent, boolean showBlackDateHeader,
+            boolean lingerOnCancel, boolean immediateClear) = 64;
+
+    // Next id = 65
 }
