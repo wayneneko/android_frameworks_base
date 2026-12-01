@@ -2304,6 +2304,15 @@ final class ActivityRecord extends WindowToken {
             boolean taskSwitch, boolean processRunning, boolean allowTaskSnapshot,
             boolean activityCreated, boolean isSimple,
             boolean activityAllDrawn) {
+        return addStartingWindow(pkg, resolvedTheme, from, newTask, taskSwitch, processRunning,
+                allowTaskSnapshot, activityCreated, isSimple, activityAllDrawn,
+                false /* suppressSplashScreen */);
+    }
+
+    private boolean addStartingWindow(String pkg, int resolvedTheme, ActivityRecord from,
+            boolean newTask, boolean taskSwitch, boolean processRunning, boolean allowTaskSnapshot,
+            boolean activityCreated, boolean isSimple, boolean activityAllDrawn,
+            boolean suppressSplashScreen) {
         // If the display is frozen, we won't do anything until the actual window is
         // displayed so there is no reason to put in the starting window.
         if (!okToDisplay()) {
@@ -2376,7 +2385,7 @@ final class ActivityRecord extends WindowToken {
 
         // There is no existing starting window, and we don't want to create a splash screen, so
         // that's it!
-        if (type != STARTING_WINDOW_TYPE_SPLASH_SCREEN) {
+        if (type != STARTING_WINDOW_TYPE_SPLASH_SCREEN || suppressSplashScreen) {
             return false;
         }
 
@@ -7201,9 +7210,19 @@ final class ActivityRecord extends WindowToken {
         final boolean newSingleActivity = !newTask && !activityCreated
                 && task.getActivity((r) -> !r.finishing && r != this) == null;
 
+        // BB10Launcher already covers the display with its expanded full-screen Active Frame
+        // canvas (pure black on cold launch); suppress Android's synthetic SplashScreen starting
+        // window while keeping TaskSnapshot starting windows intact for warm resumes.
+        final boolean suppressSplashScreen = startOptions != null
+                && startOptions.getOverrideTaskTransition()
+                && startOptions.getAnimationType() == ActivityOptions.ANIM_CUSTOM
+                && startOptions.getSplashScreenStyle() == SplashScreen.SPLASH_SCREEN_STYLE_SOLID_COLOR
+                && "org.p26.bb10launcher".equals(startOptions.getPackageName());
+
         final boolean scheduled = addStartingWindow(packageName, resolvedTheme,
                 prev, newTask || newSingleActivity, taskSwitch, processRunning,
-                allowTaskSnapshot(), activityCreated, mSplashScreenStyleSolidColor, allDrawn);
+                allowTaskSnapshot(), activityCreated, mSplashScreenStyleSolidColor, allDrawn,
+                suppressSplashScreen);
         if (DEBUG_STARTING_WINDOW_VERBOSE && scheduled) {
             Slog.d(TAG, "Scheduled starting window for " + this);
         }
