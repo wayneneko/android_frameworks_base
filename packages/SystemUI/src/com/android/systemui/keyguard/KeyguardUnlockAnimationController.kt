@@ -38,6 +38,8 @@ import androidx.core.math.MathUtils
 import com.android.app.animation.Interpolators
 import com.android.internal.R
 import com.android.keyguard.KeyguardViewController
+import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.lockscreen.BB10LockscreenViewController
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.dagger.qualifiers.Main
 import com.android.systemui.flags.FeatureFlags
@@ -86,6 +88,7 @@ const val SURFACE_BEHIND_SCALE_PIVOT_Y = 0.66f
  * lock screen is swiped away.
  */
 const val DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD = 0.15f
+const val BB10_DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD = 0.02f
 
 /**
  * Dismiss amount at which to complete the keyguard exit animation and hide the keyguard.
@@ -94,6 +97,7 @@ const val DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD = 0.15f
  * lock screen is swiped away.
  */
 const val DISMISS_AMOUNT_EXIT_KEYGUARD_THRESHOLD = 0.3f
+const val BB10_DISMISS_AMOUNT_EXIT_KEYGUARD_THRESHOLD = 0.98f
 
 /**
  * How long the canned unlock animation takes. This is used if we are unlocking from biometric auth,
@@ -164,6 +168,7 @@ constructor(
     private val notificationShadeWindowController: NotificationShadeWindowController,
     private val powerManager: PowerManager,
     private val wallpaperManager: WallpaperManager,
+    private val bb10UiModeRepository: BB10UiModeRepository,
 ) : KeyguardStateController.Callback, ISysuiUnlockAnimationController.Stub() {
 
     interface KeyguardUnlockAnimationListener {
@@ -817,6 +822,11 @@ constructor(
             return
         }
 
+        if (bb10UiModeRepository.isEnabledNow) {
+            setSurfaceBehindAppearAmount(keyguardStateController.dismissAmount.coerceIn(0f, 1f))
+            return
+        }
+
         // For fling animations, we want to animate the surface in over the full distance. If we're
         // dismissing the keyguard via a swipe gesture (or cancelling the swipe gesture), we want to
         // bring in the surface behind over a relatively short swipe distance (~15%), to keep the
@@ -881,14 +891,20 @@ constructor(
         }
 
         val dismissAmount = keyguardStateController.dismissAmount
+        val showSurfaceThreshold =
+            if (bb10UiModeRepository.isEnabledNow) {
+                BB10_DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD
+            } else {
+                DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD
+            }
 
         if (
-            dismissAmount >= DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD &&
+            dismissAmount >= showSurfaceThreshold &&
                 !keyguardViewMediator.get().requestedShowSurfaceBehindKeyguard()
         ) {
             keyguardViewMediator.get().showSurfaceBehindKeyguard()
         } else if (
-            dismissAmount < DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD &&
+            dismissAmount < showSurfaceThreshold &&
                 keyguardViewMediator.get().requestedShowSurfaceBehindKeyguard()
         ) {
             // We're no longer past the threshold but we are showing the surface. Animate it
@@ -924,6 +940,22 @@ constructor(
         }
 
         val dismissAmount = keyguardStateController.dismissAmount
+        if (bb10UiModeRepository.isEnabledNow) {
+            val isCurtainTracking =
+                BB10LockscreenViewController.getInstanceOrNull()?.isCurtainTrackingTouchNow == true
+            if (
+                dismissAmount >= 1f ||
+                    (!isCurtainTracking &&
+                        dismissAmount >= BB10_DISMISS_AMOUNT_EXIT_KEYGUARD_THRESHOLD)
+            ) {
+                setSurfaceBehindAppearAmount(1f)
+                dismissAmountThresholdsReached = true
+                keyguardViewMediator
+                    .get()
+                    .exitKeyguardAndFinishSurfaceBehindRemoteAnimation(false /* cancelled */)
+            }
+            return
+        }
         if (
             dismissAmount >= 1f ||
                 (keyguardStateController.isDismissingFromSwipe &&
@@ -947,47 +979,71 @@ constructor(
      * wallpapers, this transitions between the two wallpapers
      */
     fun setSurfaceBehindAppearAmount(amount: Float, wallpapers: Boolean = true) {
+        val isBB10 = bb10UiModeRepository.isEnabledNow
         val animationAlpha =
             when {
-                // If we're snapping the keyguard back, immediately begin fading it out.
-                keyguardStateController.isSnappingKeyguardBackAfterSwipe -> amount
                 // If the screen has turned back off, the unlock animation is going to be cancelled,
                 // so set the surface alpha to 0f so it's no longer visible.
                 !powerManager.isInteractive -> 0f
+                isBB10 ->
+                    if (
+                        keyguardStateController.isSnappingKeyguardBackAfterSwipe ||
+                            (!playingCannedUnlockAnimation &&
+                                keyguardStateController.dismissAmount <
+                                    BB10_DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD &&
+                                amount < BB10_DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD)
+                    ) {
+                        surfaceBehindAlpha
+                    } else {
+                        1f
+                    }
+                // If we're snapping the keyguard back, immediately begin fading it out.
+                keyguardStateController.isSnappingKeyguardBackAfterSwipe -> amount
                 else -> surfaceBehindAlpha
             }
 
         surfacesBehind?.forEach { surface ->
             if (!KeyguardWmStateRefactor.isEnabled) {
                 val surfaceHeight: Int = surface.endState.bounds.height().toInt()
+                val effectiveCornerRadius: Float
 
-                var scaleFactor =
-                    (SURFACE_BEHIND_START_SCALE_FACTOR +
-                        (1f - SURFACE_BEHIND_START_SCALE_FACTOR) * MathUtils.clamp(amount, 0f, 1f))
+                if (isBB10) {
+                    surfaceBehindMatrix.setTranslate(
+                        surface.endState.bounds.left,
+                        surface.endState.bounds.top,
+                    )
+                    effectiveCornerRadius = 0f
+                } else {
+                    var scaleFactor =
+                        (SURFACE_BEHIND_START_SCALE_FACTOR +
+                            (1f - SURFACE_BEHIND_START_SCALE_FACTOR) *
+                                MathUtils.clamp(amount, 0f, 1f))
 
-                // If we're dismissing via swipe to the Launcher, we'll play in-window scale
-                // animations, so don't also scale the window.
-                if (
-                    keyguardStateController.isDismissingFromSwipe &&
-                        willUnlockWithInWindowLauncherAnimations
-                ) {
-                    scaleFactor = 1f
+                    // If we're dismissing via swipe to the Launcher, we'll play in-window scale
+                    // animations, so don't also scale the window.
+                    if (
+                        keyguardStateController.isDismissingFromSwipe &&
+                            willUnlockWithInWindowLauncherAnimations
+                    ) {
+                        scaleFactor = 1f
+                    }
+
+                    // Translate up from the bottom.
+                    surfaceBehindMatrix.setTranslate(
+                        surface.endState.bounds.left,
+                        surface.endState.bounds.top +
+                            surfaceHeight * SURFACE_BEHIND_START_TRANSLATION_Y * (1f - amount),
+                    )
+
+                    // Scale up from a point at the center-bottom of the surface.
+                    surfaceBehindMatrix.postScale(
+                        scaleFactor,
+                        scaleFactor,
+                        keyguardViewController.viewRootImpl.width / 2f,
+                        surfaceHeight * SURFACE_BEHIND_SCALE_PIVOT_Y,
+                    )
+                    effectiveCornerRadius = roundedCornerRadius
                 }
-
-                // Translate up from the bottom.
-                surfaceBehindMatrix.setTranslate(
-                    surface.endState.bounds.left,
-                    surface.endState.bounds.top +
-                        surfaceHeight * SURFACE_BEHIND_START_TRANSLATION_Y * (1f - amount),
-                )
-
-                // Scale up from a point at the center-bottom of the surface.
-                surfaceBehindMatrix.postScale(
-                    scaleFactor,
-                    scaleFactor,
-                    keyguardViewController.viewRootImpl.width / 2f,
-                    surfaceHeight * SURFACE_BEHIND_SCALE_PIVOT_Y,
-                )
 
                 // SyncRtSurfaceTransactionApplier cannot apply transaction when the target view is
                 // unable to draw
@@ -998,7 +1054,7 @@ constructor(
                 ) {
                     with(SurfaceControl.Transaction()) {
                         setMatrix(leash, surfaceBehindMatrix, tmpFloat)
-                        setCornerRadius(leash, roundedCornerRadius)
+                        setCornerRadius(leash, effectiveCornerRadius)
                         setAlpha(leash, animationAlpha)
                         apply()
                     }
@@ -1006,7 +1062,7 @@ constructor(
                     applyParamsToSurface(
                         SyncRtSurfaceTransactionApplier.SurfaceParams.Builder(leash)
                             .withMatrix(surfaceBehindMatrix)
-                            .withCornerRadius(roundedCornerRadius)
+                            .withCornerRadius(effectiveCornerRadius)
                             .withAlpha(animationAlpha)
                             .build()
                     )
@@ -1015,19 +1071,28 @@ constructor(
         }
 
         if (wallpapers) {
-            // Use the amount to compute the fadeInAmount and fadeOutAmount of the home and lock
-            // screen wallpapers to manually imitate the canned unlock animation.
-            val total = (UNLOCK_ANIMATION_DURATION_MS + CANNED_UNLOCK_START_DELAY_MS).toFloat()
-            val fadeInStart = CANNED_UNLOCK_START_DELAY_MS / total
-            val fadeInAmount = maxOf(0f, (amount - fadeInStart) / (1f - fadeInStart))
+            if (
+                isBB10 &&
+                    (playingCannedUnlockAnimation ||
+                        amount >= BB10_DISMISS_AMOUNT_SHOW_SURFACE_THRESHOLD)
+            ) {
+                setWallpaperAppearAmount(1f, openingWallpapers)
+                setWallpaperAppearAmount(0f, closingWallpapers)
+            } else {
+                // Use the amount to compute the fadeInAmount and fadeOutAmount of the home and lock
+                // screen wallpapers to manually imitate the canned unlock animation.
+                val total = (UNLOCK_ANIMATION_DURATION_MS + CANNED_UNLOCK_START_DELAY_MS).toFloat()
+                val fadeInStart = CANNED_UNLOCK_START_DELAY_MS / total
+                val fadeInAmount = maxOf(0f, (amount - fadeInStart) / (1f - fadeInStart))
 
-            val fadeOutStart = LOCK_WALLPAPER_FADE_OUT_START_DELAY_MS / total
-            val fadeOutEnd = fadeOutStart + LOCK_WALLPAPER_FADE_OUT_DURATION_MS / total
-            val fadeOutAmount =
-                ((amount - fadeOutStart) / (fadeOutEnd - fadeOutStart)).coerceIn(0f, 1f)
+                val fadeOutStart = LOCK_WALLPAPER_FADE_OUT_START_DELAY_MS / total
+                val fadeOutEnd = fadeOutStart + LOCK_WALLPAPER_FADE_OUT_DURATION_MS / total
+                val fadeOutAmount =
+                    ((amount - fadeOutStart) / (fadeOutEnd - fadeOutStart)).coerceIn(0f, 1f)
 
-            setWallpaperAppearAmount(fadeInAmount, openingWallpapers)
-            setWallpaperAppearAmount(1 - fadeOutAmount, closingWallpapers)
+                setWallpaperAppearAmount(fadeInAmount, openingWallpapers)
+                setWallpaperAppearAmount(1 - fadeOutAmount, closingWallpapers)
+            }
         }
     }
 

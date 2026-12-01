@@ -34,6 +34,7 @@ import androidx.annotation.DrawableRes;
 import androidx.annotation.Nullable;
 
 import com.android.systemui.Flags;
+import com.android.systemui.bb10.bouncer.BB10BouncerStyler;
 import com.android.systemui.bouncer.shared.constants.PinBouncerConstants.Color;
 import com.android.systemui.bouncer.ui.BouncerColors;
 import com.android.systemui.res.R;
@@ -48,6 +49,7 @@ public class NumPadButton extends AlphaOptimizedImageButton
     private int mOrientation;
     private int mStyleAttr;
     private boolean mIsTransparentMode;
+    private boolean mBB10Styled = false;
 
     @DrawableRes
     private int mDrawableForTransparentMode = 0;
@@ -59,6 +61,9 @@ public class NumPadButton extends AlphaOptimizedImageButton
         super(context, attrs);
         mStyleAttr = attrs.getStyleAttribute();
         setupAnimator();
+        if (BB10BouncerStyler.isBB10ModeEnabled()) {
+            reloadColors();
+        }
     }
 
     @Override
@@ -69,6 +74,14 @@ public class NumPadButton extends AlphaOptimizedImageButton
     @Override
     public void setEnabled(boolean enabled) {
         super.setEnabled(enabled);
+        if (mBB10Styled) {
+            if (lockscreenTimeoutDeactivatePinPad()) {
+                setAlpha(
+                        enabled ? 1f : DISABLED_FOREGROUND_ALPHA,
+                        enabled ? 1f : DISABLED_BACKGROUND_ALPHA);
+            }
+            return;
+        }
         if (mAnimator == null || !lockscreenTimeoutDeactivatePinPad()) {
             return;
         }
@@ -81,8 +94,17 @@ public class NumPadButton extends AlphaOptimizedImageButton
 
     @Override
     public void setAlpha(float fgAlpha, float bgAlpha) {
+        if (mBB10Styled) {
+            BB10BouncerStyler.tintNumPadButtonDrawable(this, fgAlpha);
+            if (getBackground() != null) {
+                getBackground().mutate().setAlpha(i(bgAlpha));
+            }
+            return;
+        }
         reloadIconTintWithAlpha(fgAlpha);
-        getBackground().mutate().setAlpha(i(bgAlpha));
+        if (getBackground() != null) {
+            getBackground().mutate().setAlpha(i(bgAlpha));
+        }
     }
 
     @Override
@@ -107,7 +129,7 @@ public class NumPadButton extends AlphaOptimizedImageButton
         super.onLayout(changed, l, t, r, b);
         int width = r - l;
         int height = b - t;
-        if (mAnimator != null) mAnimator.onLayout(width, height);
+        if (mAnimator != null && !mBB10Styled) mAnimator.onLayout(width, height);
     }
 
     @Override
@@ -117,11 +139,11 @@ public class NumPadButton extends AlphaOptimizedImageButton
         }
         switch(event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                if (mAnimator != null) mAnimator.expand();
+                if (!mBB10Styled && mAnimator != null) mAnimator.expand();
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                if (mAnimator != null) mAnimator.contract();
+                if (!mBB10Styled && mAnimator != null) mAnimator.contract();
                 break;
         }
         return super.onTouchEvent(event);
@@ -131,6 +153,19 @@ public class NumPadButton extends AlphaOptimizedImageButton
      * Reload colors from resources.
      **/
     public void reloadColors() {
+        if (BB10BouncerStyler.isBB10ModeEnabled()) {
+            mBB10Styled = true;
+            BB10BouncerStyler.styleNumPadButton(
+                    this, mIsTransparentMode, lockscreenTimeoutDeactivatePinPad());
+            return;
+        }
+
+        if (mBB10Styled) {
+            mBB10Styled = false;
+            restoreStockBackground();
+            setupAnimator();
+        }
+
         if (mAnimator != null) mAnimator.reloadColors(getContext());
 
         if (lockscreenTimeoutDeactivatePinPad()) {
@@ -142,6 +177,19 @@ public class NumPadButton extends AlphaOptimizedImageButton
         ((VectorDrawable) getDrawable()).setTintList(ColorStateList.valueOf(imageColor));
     }
 
+    private void restoreStockBackground() {
+        if (mIsTransparentMode) {
+            setBackgroundColor(getResources().getColor(android.R.color.transparent));
+        } else {
+            Drawable bgDrawable = getContext().getDrawable(R.drawable.num_pad_key_background);
+            if (Flags.bouncerUiRevamp2() && bgDrawable != null) {
+                int bgColor = BouncerColors.pinActionBg(getContext());
+                bgDrawable.setTint(bgColor);
+            }
+            setBackground(bgDrawable);
+        }
+    }
+
     private void reloadIconTintWithAlpha(float alpha) {
         int textColorResId = mIsTransparentMode ? Color.actionWithAutoConfirm : Color.action;
         int iconColor = ColorUtilKt.getColorWithAlpha(getContext().getColor(textColorResId), alpha);
@@ -150,6 +198,14 @@ public class NumPadButton extends AlphaOptimizedImageButton
 
     @Override
     public void setProgress(float progress) {
+        if (mBB10Styled) {
+            if (lockscreenTimeoutDeactivatePinPad()) {
+                float fgAlpha = progress * (isEnabled() ? 1f : DISABLED_FOREGROUND_ALPHA);
+                float bgAlpha = progress * (isEnabled() ? 1f : DISABLED_BACKGROUND_ALPHA);
+                setAlpha(fgAlpha, bgAlpha);
+            }
+            return;
+        }
         if (mAnimator != null) {
             mAnimator.setProgress(progress, isEnabled());
         }

@@ -17,6 +17,8 @@ package com.android.keyguard;
 
 import static android.security.Flags.lockscreenTimeoutDeactivatePinPad;
 
+import static com.android.keyguard.NumPadAnimatableKt.DISABLED_BACKGROUND_ALPHA;
+import static com.android.keyguard.NumPadAnimatableKt.DISABLED_FOREGROUND_ALPHA;
 import static com.android.systemui.Flags.bouncerUiRevamp2;
 
 import android.content.Context;
@@ -39,6 +41,7 @@ import androidx.annotation.Nullable;
 
 import com.android.settingslib.Utils;
 import com.android.systemui.FontStyles;
+import com.android.systemui.bb10.bouncer.BB10BouncerStyler;
 import com.android.systemui.bouncer.shared.constants.PinBouncerConstants.Color;
 import com.android.systemui.bouncer.ui.helper.BouncerHapticPlayer;
 import com.android.systemui.res.R;
@@ -64,6 +67,13 @@ public class NumPadKey extends ViewGroup implements NumPadAnimationListener, Num
     private int mOrientation;
     @Nullable
     private BouncerHapticPlayer mBouncerHapticPlayer;
+    @Nullable
+    private final Drawable mStockBackground;
+    @Nullable
+    private final Typeface mStockDigitTypeface;
+    @Nullable
+    private final Typeface mStockKlondikeTypeface;
+    private boolean mBB10Styled = false;
 
     private View.OnClickListener mListener = new View.OnClickListener() {
         @Override
@@ -136,6 +146,13 @@ public class NumPadKey extends ViewGroup implements NumPadAnimationListener, Num
             mDigitText.setTypeface(
                     Typeface.create(FontStyles.GSF_LABEL_SMALL_EMPHASIZED, Typeface.NORMAL));
         }
+
+        mStockBackground = getBackground();
+        mStockDigitTypeface = mDigitText.getTypeface();
+        mStockKlondikeTypeface = mKlondikeText.getTypeface();
+        if (BB10BouncerStyler.isBB10ModeEnabled()) {
+            reloadColors();
+        }
     }
 
     public void setDigit(int digit) {
@@ -170,6 +187,14 @@ public class NumPadKey extends ViewGroup implements NumPadAnimationListener, Num
     @Override
     public void setEnabled(boolean enabled) {
         super.setEnabled(enabled);
+        if (mBB10Styled) {
+            if (lockscreenTimeoutDeactivatePinPad()) {
+                setAlpha(
+                        enabled ? 1f : DISABLED_FOREGROUND_ALPHA,
+                        enabled ? 1f : DISABLED_BACKGROUND_ALPHA);
+            }
+            return;
+        }
         if (mAnimator == null || !lockscreenTimeoutDeactivatePinPad()) {
             return;
         }
@@ -184,6 +209,28 @@ public class NumPadKey extends ViewGroup implements NumPadAnimationListener, Num
      * Reload colors from resources.
      **/
     public void reloadColors() {
+        if (BB10BouncerStyler.isBB10ModeEnabled()) {
+            mBB10Styled = true;
+            BB10BouncerStyler.styleNumPadKey(this, mDigitText, mKlondikeText);
+            if (lockscreenTimeoutDeactivatePinPad()) {
+                setAlpha(
+                        isEnabled() ? 1f : DISABLED_FOREGROUND_ALPHA,
+                        isEnabled() ? 1f : DISABLED_BACKGROUND_ALPHA);
+            }
+            return;
+        }
+
+        if (mBB10Styled) {
+            mBB10Styled = false;
+            if (mStockBackground != null) {
+                setBackground(mStockBackground);
+            }
+            mDigitText.setTypeface(mStockDigitTypeface);
+            mDigitText.setTextScaleX(1f);
+            mKlondikeText.setTypeface(mStockKlondikeTypeface);
+            mKlondikeText.setAlpha(1f);
+        }
+
         int textColor = getContext().getColor(Color.digit);
         int klondikeColor = Utils.getColorAttr(getContext(), android.R.attr.textColorSecondary)
                 .getDefaultColor();
@@ -201,11 +248,11 @@ public class NumPadKey extends ViewGroup implements NumPadAnimationListener, Num
         switch(event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 doHapticKeyClick();
-                if (mAnimator != null && mAnimationsEnabled) mAnimator.expand();
+                if (!mBB10Styled && mAnimator != null && mAnimationsEnabled) mAnimator.expand();
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                if (mAnimator != null && mAnimationsEnabled) mAnimator.contract();
+                if (!mBB10Styled && mAnimator != null && mAnimationsEnabled) mAnimator.contract();
                 break;
         }
         return super.onTouchEvent(event);
@@ -214,7 +261,12 @@ public class NumPadKey extends ViewGroup implements NumPadAnimationListener, Num
     @Override
     public void setAlpha(float fgAlpha, float bgAlpha) {
         mDigitText.setAlpha(fgAlpha);
-        getBackground().mutate().setAlpha(i(bgAlpha));
+        if (mBB10Styled) {
+            mKlondikeText.setAlpha(fgAlpha);
+        }
+        if (getBackground() != null) {
+            getBackground().mutate().setAlpha(i(bgAlpha));
+        }
     }
 
     @Override
@@ -253,7 +305,7 @@ public class NumPadKey extends ViewGroup implements NumPadAnimationListener, Num
 
         int width = r - l;
         int height = b - t;
-        if (mAnimator != null) mAnimator.onLayout(width, height);
+        if (mAnimator != null && !mBB10Styled) mAnimator.onLayout(width, height);
     }
 
     @Override
@@ -270,6 +322,14 @@ public class NumPadKey extends ViewGroup implements NumPadAnimationListener, Num
 
     @Override
     public void setProgress(float progress) {
+        if (mBB10Styled) {
+            if (lockscreenTimeoutDeactivatePinPad()) {
+                float fgAlpha = progress * (isEnabled() ? 1f : DISABLED_FOREGROUND_ALPHA);
+                float bgAlpha = progress * (isEnabled() ? 1f : DISABLED_BACKGROUND_ALPHA);
+                setAlpha(fgAlpha, bgAlpha);
+            }
+            return;
+        }
         if (mAnimator != null) {
             mAnimator.setProgress(progress, isEnabled());
         }

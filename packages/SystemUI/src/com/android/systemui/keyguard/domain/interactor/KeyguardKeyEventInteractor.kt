@@ -21,6 +21,9 @@ import android.media.AudioManager
 import android.view.KeyEvent
 import com.android.systemui.Flags
 import com.android.systemui.back.domain.interactor.BackActionInteractor
+import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.bouncer.BB10PendingBouncerInputBuffer
+import com.android.systemui.bb10.lockscreen.BB10LockscreenViewController
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.deviceentry.domain.interactor.DeviceEntryInteractor
 import com.android.systemui.keyevent.domain.interactor.SysUIKeyEventHandler.Companion.handleAction
@@ -33,6 +36,7 @@ import com.android.systemui.shade.ShadeController
 import com.android.systemui.shade.ShadeDisplayAware
 import com.android.systemui.statusbar.StatusBarState
 import com.android.systemui.statusbar.phone.StatusBarKeyguardViewManager
+import com.android.systemui.statusbar.policy.KeyguardStateController
 import javax.inject.Inject
 
 /** Handles key events arriving when the keyguard is showing or device is dozing. */
@@ -49,13 +53,87 @@ constructor(
     private val deviceEntryInteractor: DeviceEntryInteractor,
     private val powerInteractor: PowerInteractor,
     private val keyguardMediaKeyInteractor: KeyguardMediaKeyInteractor,
+    private val bb10UiModeRepository: BB10UiModeRepository,
+    private val keyguardStateController: KeyguardStateController,
 ) {
+    private var consumedDirectInputKeyCode: Int = KeyEvent.KEYCODE_UNKNOWN
 
     fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (statusBarStateController.isDozing) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_VOLUME_DOWN,
                 KeyEvent.KEYCODE_VOLUME_UP -> return dispatchVolumeKeyEvent(event)
+            }
+        }
+
+        if (
+            consumedDirectInputKeyCode != KeyEvent.KEYCODE_UNKNOWN &&
+                event.keyCode == consumedDirectInputKeyCode
+        ) {
+            if (event.action == KeyEvent.ACTION_UP || event.isCanceled) {
+                consumedDirectInputKeyCode = KeyEvent.KEYCODE_UNKNOWN
+                return true
+            }
+            if (
+                event.action == KeyEvent.ACTION_DOWN &&
+                    event.repeatCount > 0 &&
+                    !statusBarKeyguardViewManager.primaryBouncerIsShowing()
+            ) {
+                return true
+            }
+        }
+
+        if (
+            bb10UiModeRepository.isEnabledNow &&
+                isDeviceAwake() &&
+                statusBarStateController.state == StatusBarState.KEYGUARD &&
+                !statusBarKeyguardViewManager.primaryBouncerIsOrWillBeShowing()
+        ) {
+            val isSpaceOrEnter =
+                event.keyCode == KeyEvent.KEYCODE_SPACE ||
+                    event.keyCode == KeyEvent.KEYCODE_ENTER ||
+                    event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+            if (keyguardStateController.canDismissLockScreen()) {
+                if (isSpaceOrEnter) {
+                    if (event.handleAction()) {
+                        if (!event.isCanceled) {
+                            val animated =
+                                BB10LockscreenViewController.getInstanceOrNull()
+                                    ?.animateUnlockFromKeyboard() == true
+                            return if (animated) {
+                                true
+                            } else {
+                                collapseShadeLockedOrShowPrimaryBouncer(
+                                    loggingReason = "BB10 confirm key"
+                                )
+                            }
+                        }
+                        return true
+                    }
+                    return true
+                }
+            } else {
+                if (isSpaceOrEnter) {
+                    if (event.handleAction()) {
+                        if (!event.isCanceled) {
+                            return collapseShadeLockedOrShowPrimaryBouncer(
+                                loggingReason = "BB10 confirm key"
+                            )
+                        }
+                        return true
+                    }
+                    return true
+                }
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    if (BB10PendingBouncerInputBuffer.offerFromKeyEvent(event)) {
+                        consumedDirectInputKeyCode = event.keyCode
+                        statusBarKeyguardViewManager.showPrimaryBouncer(
+                            true,
+                            "BB10 physical keyboard direct input",
+                        )
+                        return true
+                    }
+                }
             }
         }
 
@@ -88,7 +166,11 @@ constructor(
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
                 val device = event.getDevice()
-                if (device != null && device.isFullKeyboard() && device.isExternal()) {
+                if (
+                    device != null &&
+                        device.isFullKeyboard() &&
+                        (device.isExternal() || bb10UiModeRepository.isEnabledNow)
+                ) {
                     powerInteractor.onUserTouch()
                 }
             }

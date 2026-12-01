@@ -39,6 +39,9 @@ import com.android.internal.util.LatencyTracker;
 import com.android.internal.widget.LockPatternUtils;
 import com.android.keyguard.KeyguardSecurityModel.SecurityMode;
 import com.android.keyguard.domain.interactor.KeyguardKeyboardInteractor;
+import com.android.systemui.bb10.BB10UiModeRepository;
+import com.android.systemui.bb10.bouncer.BB10BouncerStyler;
+import com.android.systemui.bb10.bouncer.BB10PendingBouncerInputBuffer;
 import com.android.systemui.bouncer.ui.helper.BouncerHapticPlayer;
 import com.android.systemui.classifier.FalsingCollector;
 import com.android.systemui.flags.FeatureFlags;
@@ -56,16 +59,47 @@ public abstract class KeyguardPinBasedInputViewController<T extends KeyguardPinB
     protected PasswordTextView mPasswordEntry;
     private Boolean mShowAnimations;
     private InputManager mInputManager;
+    private final BB10UiModeRepository.Listener mBB10ModeListener =
+            enabled -> BB10BouncerStyler.applyToPinBouncer(mView, mPasswordEntry);
 
     private final OnKeyListener mOnKeyListener = (v, keyCode, event) -> {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
-            return mView.onKeyDown(keyCode, event);
+            if (mView.onKeyDown(keyCode, event)) {
+                return true;
+            }
+            Character digit = BB10PendingBouncerInputBuffer.resolveDigitFromKeyEvent(event);
+            if (digit != null) {
+                performPhysicalDigitInput(digit);
+                return true;
+            }
+            return false;
         }
         if (event.getAction() == KeyEvent.ACTION_UP) {
-            return mView.onKeyUp(keyCode, event);
+            if (mView.onKeyUp(keyCode, event)) {
+                return true;
+            }
+            if (BB10PendingBouncerInputBuffer.resolveDigitFromKeyEvent(event) != null) {
+                return true;
+            }
+            return false;
         }
         return false;
     };
+
+    private void performPhysicalDigitInput(char digit) {
+        if (!mPasswordEntry.isEnabled()) {
+            return;
+        }
+        int number = digit - '0';
+        int index = mView.getNumberIndex(number);
+        NumPadKey[] buttons = mView.getButtons();
+        if (buttons != null && index >= 0 && index < buttons.length && buttons[index] != null) {
+            buttons[index].performClick();
+        } else {
+            mPasswordEntry.append(digit);
+        }
+        BB10BouncerStyler.refreshPinEntryDots(mPasswordEntry);
+    }
 
     private final OnTouchListener mActionButtonTouchListener = (v, event) -> {
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -220,10 +254,19 @@ public abstract class KeyguardPinBasedInputViewController<T extends KeyguardPinB
                     R.dimen.keyguard_pin_field_height);
         }
 
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null) {
+            bb10Repo.addListener(mBB10ModeListener);
+        }
+        BB10BouncerStyler.applyToPinBouncer(mView, mPasswordEntry);
+
         mPasswordEntry.sendAccessibilityEvent(TYPE_VIEW_FOCUSED);
     }
 
     private void setKeyboardBasedFocusOutline(boolean isAnyKeyboardConnected) {
+        if (BB10BouncerStyler.isBB10ModeEnabled()) {
+            return;
+        }
         Drawable background = mPasswordEntry.getBackground();
         if (!(background instanceof StateListDrawable)) return;
         Drawable stateDrawable = ((StateListDrawable) background).getStateDrawable(0);
@@ -244,6 +287,11 @@ public abstract class KeyguardPinBasedInputViewController<T extends KeyguardPinB
     protected void onViewDetached() {
         super.onViewDetached();
 
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null) {
+            bb10Repo.removeListener(mBB10ModeListener);
+        }
+
         if (hideLastCharWithPhysicalInput()) {
             mInputManager.unregisterInputDeviceListener(this);
         }
@@ -257,18 +305,32 @@ public abstract class KeyguardPinBasedInputViewController<T extends KeyguardPinB
     @Override
     public void onResume(int reason) {
         super.onResume(reason);
+        BB10BouncerStyler.applyToPinBouncer(mView, mPasswordEntry);
         // It's possible to reach a state here where mPasswordEntry believes it is focused
         // but it is not actually focused. This state will prevent the view from gaining focus,
         // as requestFocus will no-op since the focus flag is already set. By clearing focus first,
         // it's guaranteed that the view has focus.
         mPasswordEntry.clearFocus();
         mPasswordEntry.requestFocus();
+
+        Character pendingDigit = BB10PendingBouncerInputBuffer.pollDigitChar();
+        if (pendingDigit != null && mPasswordEntry.isEnabled()) {
+            mPasswordEntry.append(pendingDigit);
+            BB10BouncerStyler.refreshPinEntryDots(mPasswordEntry);
+        }
+    }
+
+    @Override
+    protected void onUserInput() {
+        super.onUserInput();
+        BB10BouncerStyler.refreshPinEntryDots(mPasswordEntry);
     }
 
     @Override
     void resetState() {
         mMessageAreaController.setMessage(getInitialMessageResId());
         mView.setPasswordEntryEnabled(true);
+        BB10BouncerStyler.applyToPinBouncer(mView, mPasswordEntry);
     }
 
     @Override

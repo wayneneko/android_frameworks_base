@@ -27,6 +27,7 @@ import android.os.UserHandle;
 import android.os.UserManager;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Selection;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.method.TextKeyListener;
@@ -35,6 +36,9 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewGroup.MarginLayoutParams;
+import android.view.ViewTreeObserver;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -48,6 +52,9 @@ import com.android.internal.widget.LockPatternUtils;
 import com.android.keyguard.KeyguardSecurityModel.SecurityMode;
 import com.android.keyguard.domain.interactor.KeyguardKeyboardInteractor;
 import com.android.systemui.Flags;
+import com.android.systemui.bb10.BB10UiModeRepository;
+import com.android.systemui.bb10.bouncer.BB10BouncerStyler;
+import com.android.systemui.bb10.bouncer.BB10PendingBouncerInputBuffer;
 import com.android.systemui.bouncer.ui.helper.BouncerHapticPlayer;
 import com.android.systemui.classifier.FalsingCollector;
 import com.android.systemui.dagger.qualifiers.Main;
@@ -58,6 +65,7 @@ import com.android.systemui.user.domain.interactor.SelectedUserInteractor;
 import com.android.systemui.util.concurrency.DelayableExecutor;
 import com.android.systemui.util.wrapper.LockPatternCheckerWrapper;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 
@@ -78,6 +86,16 @@ public class KeyguardPasswordViewController
     private EditText mPasswordEntry;
     private ImageView mSwitchImeButton;
     private boolean mPaused;
+    private boolean mUserRequestedSoftKeyboard = false;
+    private boolean mLastKeyboardConnected = false;
+    private final ViewTreeObserver.OnWindowFocusChangeListener mBB10WindowFocusListener =
+            hasFocus -> {
+                if (hasFocus) {
+                    suppressAutoSoftKeyboardIfNeeded();
+                }
+            };
+    private final BB10UiModeRepository.Listener mBB10ModeListener =
+            enabled -> applyBB10PasswordStyle();
 
     private final OnEditorActionListener mOnEditorActionListener = (v, actionId, event) -> {
         // Check if this was the result of hitting the IME done action
@@ -198,6 +216,12 @@ public class KeyguardPasswordViewController
                 if (mAutomotiveAndVisibleBackgroundUsers) {
                     mInputMethodManager.restartInput(v);
                 }
+                if (BB10BouncerStyler.shouldSuppressAutoSoftInput(getContext())) {
+                    mUserRequestedSoftKeyboard = true;
+                    mPasswordEntry.setShowSoftInputOnFocus(true);
+                    mView.showKeyboard();
+                    mInputMethodManager.showSoftInput(mPasswordEntry, 0);
+                }
                 mKeyguardSecurityCallback.userActivity();
             }
 
@@ -244,9 +268,61 @@ public class KeyguardPasswordViewController
                     .getDimension(R.dimen.keyguard_password_field_width);
         }
 
+        mView.getViewTreeObserver().addOnWindowFocusChangeListener(mBB10WindowFocusListener);
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null) {
+            bb10Repo.addListener(mBB10ModeListener);
+        }
+        applyBB10PasswordStyle();
+    }
+
+    private void applyBB10PasswordStyle() {
+        BB10BouncerStyler.applyToPasswordBouncer(mView, mPasswordEntry, mSwitchImeButton);
+        if (BB10BouncerStyler.isBB10ModeEnabled()) {
+            boolean suppressSoft = BB10BouncerStyler.shouldSuppressAutoSoftInput(getContext());
+            mPasswordEntry.setShowSoftInputOnFocus(!suppressSoft || mUserRequestedSoftKeyboard);
+            if (suppressSoft && !mUserRequestedSoftKeyboard) {
+                suppressAutoSoftKeyboardIfNeeded();
+            }
+        } else {
+            mUserRequestedSoftKeyboard = false;
+            mPasswordEntry.setShowSoftInputOnFocus(true);
+            if (Flags.pinInputFieldStyledFocusState()) {
+                setPasswordFieldFocusBackground(mLastKeyboardConnected);
+            }
+            mView.setPasswordEntryEnabled(mPasswordEntry.isEnabled());
+        }
+    }
+
+    private void suppressAutoSoftKeyboardIfNeeded() {
+        if (!BB10BouncerStyler.shouldSuppressAutoSoftInput(getContext())
+                || mUserRequestedSoftKeyboard) {
+            return;
+        }
+        mPasswordEntry.setShowSoftInputOnFocus(false);
+        mView.post(() -> {
+            if (!mPasswordEntry.isAttachedToWindow()
+                    || !BB10BouncerStyler.shouldSuppressAutoSoftInput(getContext())
+                    || mUserRequestedSoftKeyboard) {
+                return;
+            }
+            if (!mPaused && mResumed) {
+                mPasswordEntry.requestFocus();
+            }
+            WindowInsetsController wic = mPasswordEntry.getWindowInsetsController();
+            if (wic != null) {
+                wic.hide(WindowInsets.Type.ime());
+            }
+            mInputMethodManager.hideSoftInputFromWindow(mPasswordEntry.getWindowToken(), 0);
+        });
     }
 
     private void setPasswordFieldFocusBackground(boolean isAnyKeyboardConnected) {
+        mLastKeyboardConnected = isAnyKeyboardConnected;
+        if (BB10BouncerStyler.isBB10ModeEnabled()) {
+            BB10BouncerStyler.enforcePasswordFieldUntintedIfBB10(mPasswordEntry);
+            return;
+        }
         if (isAnyKeyboardConnected) {
             mPasswordEntry.setBackground(mFocusedPasswordFieldBackground);
         } else {
@@ -257,6 +333,11 @@ public class KeyguardPasswordViewController
     @Override
     protected void onViewDetached() {
         super.onViewDetached();
+        mView.getViewTreeObserver().removeOnWindowFocusChangeListener(mBB10WindowFocusListener);
+        BB10UiModeRepository bb10Repo = BB10UiModeRepository.getInstanceOrNull();
+        if (bb10Repo != null) {
+            bb10Repo.removeListener(mBB10ModeListener);
+        }
         mPasswordEntry.setOnEditorActionListener(null);
         mPostureController.removeCallback(mPostureCallback);
     }
@@ -267,6 +348,12 @@ public class KeyguardPasswordViewController
     }
 
     @Override
+    protected void handleAttemptLockout(Duration lockoutEndTime) {
+        super.handleAttemptLockout(lockoutEndTime);
+        BB10BouncerStyler.enforcePasswordFieldUntintedIfBB10(mPasswordEntry);
+    }
+
+    @Override
     void resetState() {
         mPasswordEntry.setTextOperationUser(
                 UserHandle.of(mSelectedUserInteractor.getSelectedUserId()));
@@ -274,6 +361,8 @@ public class KeyguardPasswordViewController
         final boolean wasDisabled = mPasswordEntry.isEnabled();
         mView.setPasswordEntryEnabled(true);
         mView.setPasswordEntryInputEnabled(true);
+        BB10BouncerStyler.enforcePasswordFieldUntintedIfBB10(mPasswordEntry);
+        BB10BouncerStyler.styleMessageAndEcaAreas(mView, BB10BouncerStyler.isBB10ModeEnabled());
         // Don't call showSoftInput when PasswordEntry is invisible or in pausing stage.
         if (!mResumed || !mPasswordEntry.isVisibleToUser()) {
             return;
@@ -287,6 +376,24 @@ public class KeyguardPasswordViewController
     public void onResume(int reason) {
         super.onResume(reason);
         mPaused = false;
+        applyBB10PasswordStyle();
+        mPasswordEntry.requestFocus();
+
+        Character pendingChar = BB10PendingBouncerInputBuffer.pollPrintableChar();
+        if (pendingChar != null && mPasswordEntry.isEnabled()) {
+            Editable editable = mPasswordEntry.getText();
+            if (editable != null) {
+                editable.append(pendingChar);
+                Selection.setSelection(editable, editable.length());
+            } else {
+                mPasswordEntry.append(String.valueOf(pendingChar));
+                Editable updated = mPasswordEntry.getText();
+                if (updated != null) {
+                    Selection.setSelection(updated, updated.length());
+                }
+            }
+        }
+
         if (reason != KeyguardSecurityView.SCREEN_ON || mShowImeAtScreenOn) {
             showInput();
         }
@@ -294,6 +401,16 @@ public class KeyguardPasswordViewController
 
     private void showInput() {
         if (!mKeyguardViewController.isBouncerShowing()) {
+            return;
+        }
+
+        if (BB10BouncerStyler.shouldSuppressAutoSoftInput(getContext())
+                && !mUserRequestedSoftKeyboard) {
+            mPasswordEntry.setShowSoftInputOnFocus(false);
+            if (mView.isShown()) {
+                mPasswordEntry.requestFocus();
+            }
+            suppressAutoSoftKeyboardIfNeeded();
             return;
         }
 
@@ -308,6 +425,7 @@ public class KeyguardPasswordViewController
             return;
         }
         mPaused = true;
+        mUserRequestedSoftKeyboard = false;
 
         if (!mPasswordEntry.isVisibleToUser()) {
             // Reset all states directly and then hide IME when the screen turned off.
