@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Zinwa P26 Contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="12dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="32">
+    <!-- BB10 OS 10.3 NFC N-Mark: slender interlocking double-diagonal N with 180-deg symmetric curved feet -->
+    <!-- Left stem + upper diagonal bar + bottom-left curved foot -->
+    <path
+        android:pathData="M5.01,3.89 L14.95,13.83 L14.95,18.02 L6.56,9.63 L6.56,22.37 C6.56,25.47 7.81,27.65 10.06,28.81 L9.59,29.20 C6.41,29.20 5.01,27.03 5.01,23.14 Z"
+        android:fillColor="#FFFFFF" />
+    <!-- Right stem + lower diagonal bar + top-right curved serif (exact 180-deg symmetry) -->
+    <path
+        android:pathData="M18.99,28.11 L9.05,18.17 L9.05,13.98 L17.44,22.37 L17.44,9.63 C17.44,6.53 16.19,4.35 13.94,3.19 L14.41,2.80 C17.59,2.80 18.99,4.97 18.99,8.86 Z"
+        android:fillColor="#FFFFFF" />
+</vector>

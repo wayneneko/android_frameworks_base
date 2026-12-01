@@ -17,6 +17,7 @@
 package com.android.systemui.statusbar.policy;
 
 import android.annotation.NonNull;
+import android.annotation.Nullable;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -25,7 +26,9 @@ import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.content.res.TypedArray;
 import android.database.ContentObserver;
+import android.graphics.Color;
 import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.icu.lang.UCharacter;
 import android.icu.text.DateTimePatternGenerator;
 import android.os.Bundle;
@@ -40,10 +43,15 @@ import android.text.format.DateFormat;
 import android.text.style.CharacterStyle;
 import android.text.style.RelativeSizeSpan;
 import android.util.AttributeSet;
+import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
 import android.view.Display;
+import android.view.View;
 import android.widget.TextView;
 
+import com.android.internal.policy.SystemBarUtils;
+import com.android.keyguard.KeyguardUpdateMonitor;
+import com.android.keyguard.KeyguardUpdateMonitorCallback;
 import com.android.settingslib.Utils;
 import com.android.settingslib.applications.InterestingConfigChanges;
 import com.android.systemui.Dependency;
@@ -106,6 +114,31 @@ public class Clock extends TextView implements
 
     private boolean mShouldApplyPadding = true;
 
+    public static final int BB10_TINT_OVERRIDE_NONE = 0;
+    public static final int BB10_TINT_OVERRIDE_FORCE_LIGHT = 1;
+    public static final int BB10_TINT_OVERRIDE_FORCE_DARK = 2;
+    private static final int BB10_DARK_CLOCK_COLOR = 0xFF181A1E;
+
+    private boolean mBB10StyleEnabled = false;
+    private boolean mLastFormatBB10Style = false;
+    private int mBB10TintOverride = BB10_TINT_OVERRIDE_NONE;
+    private Typeface mOriginalTypeface;
+    @Nullable private KeyguardUpdateMonitor mKeyguardUpdateMonitor;
+    private boolean mKeyguardVisible = false;
+    private int mRequestedVisibility = View.VISIBLE;
+    private boolean mSuppressedForBB10Keyguard = false;
+
+    private final KeyguardUpdateMonitorCallback mKeyguardCallback =
+            new KeyguardUpdateMonitorCallback() {
+                @Override
+                public void onKeyguardVisibilityChanged(boolean visible) {
+                    if (mKeyguardVisible != visible) {
+                        mKeyguardVisible = visible;
+                        updateClockVisibility();
+                    }
+                }
+            };
+
     /**
      * Color to be set on this {@link TextView}, when wallpaperTextColor is <b>not</b> utilized.
      */
@@ -154,6 +187,14 @@ public class Clock extends TextView implements
         mUserTracker = Dependency.get(UserTracker.class);
         mInterestingConfigChanges = new InterestingConfigChanges(
                 ActivityInfo.CONFIG_FONT_SCALE | ActivityInfo.CONFIG_DENSITY);
+        mRequestedVisibility = super.getVisibility();
+        try {
+            mKeyguardUpdateMonitor = Dependency.get(KeyguardUpdateMonitor.class);
+            if (mKeyguardUpdateMonitor != null) {
+                mKeyguardVisible = mKeyguardUpdateMonitor.isKeyguardVisible();
+            }
+        } catch (Throwable ignored) {
+        }
 
         setIncludeFontPadding(false);
     }
@@ -164,7 +205,7 @@ public class Clock extends TextView implements
         bundle.putParcelable(CLOCK_SUPER_PARCELABLE, super.onSaveInstanceState());
         bundle.putInt(CURRENT_USER_ID, mCurrentUserId);
         bundle.putBoolean(SHOW_SECONDS, mShowSeconds);
-        bundle.putInt(VISIBILITY, getVisibility());
+        bundle.putInt(VISIBILITY, mRequestedVisibility);
 
         return bundle;
     }
@@ -183,7 +224,31 @@ public class Clock extends TextView implements
         }
         mShowSeconds = bundle.getBoolean(SHOW_SECONDS, false);
         if (bundle.containsKey(VISIBILITY)) {
-            super.setVisibility(bundle.getInt(VISIBILITY));
+            mRequestedVisibility = bundle.getInt(VISIBILITY);
+            updateClockVisibility();
+        }
+    }
+
+    @Override
+    public void setVisibility(int visibility) {
+        mRequestedVisibility = visibility;
+        updateClockVisibility();
+    }
+
+    private void updateClockVisibility() {
+        final boolean suppress = mBB10StyleEnabled && mKeyguardVisible;
+        final boolean wasSuppressed = mSuppressedForBB10Keyguard;
+        mSuppressedForBB10Keyguard = suppress;
+        final int targetVisibility =
+                (suppress && mRequestedVisibility == View.VISIBLE)
+                        ? View.INVISIBLE
+                        : mRequestedVisibility;
+        if (super.getVisibility() != targetVisibility) {
+            super.setVisibility(targetVisibility);
+        }
+        if (wasSuppressed && !suppress && mRequestedVisibility == View.VISIBLE) {
+            animate().cancel();
+            setAlpha(1f);
         }
     }
 
@@ -212,7 +277,12 @@ public class Clock extends TextView implements
                     false, mContentObserver);
             mUserTracker.addCallback(mUserChangedCallback, mContext.getMainExecutor());
             mCurrentUserId = mUserTracker.getUserId();
+            if (mKeyguardUpdateMonitor != null) {
+                mKeyguardVisible = mKeyguardUpdateMonitor.isKeyguardVisible();
+                mKeyguardUpdateMonitor.registerCallback(mKeyguardCallback);
+            }
         }
+        updateClockVisibility();
 
         // The time zone may have changed while the receiver wasn't registered, so update the Time
         mCalendar = Calendar.getInstance(TimeZone.getDefault());
@@ -241,6 +311,9 @@ public class Clock extends TextView implements
             mContext.getContentResolver().unregisterContentObserver(mContentObserver);
             Dependency.get(TunerService.class).removeTunable(this);
             mUserTracker.removeCallback(mUserChangedCallback);
+            if (mKeyguardUpdateMonitor != null) {
+                mKeyguardUpdateMonitor.removeCallback(mKeyguardCallback);
+            }
         }
     }
 
@@ -308,7 +381,75 @@ public class Clock extends TextView implements
     @Override
     public void onDarkChanged(ArrayList<Rect> areas, float darkIntensity, int tint) {
         mNonAdaptedColor = DarkIconDispatcher.getTint(areas, this, tint);
-        setTextColor(mNonAdaptedColor);
+        applyBB10EffectiveTextColor();
+    }
+
+    private void applyBB10EffectiveTextColor() {
+        switch (mBB10TintOverride) {
+            case BB10_TINT_OVERRIDE_FORCE_LIGHT:
+                setTextColor(Color.WHITE);
+                break;
+            case BB10_TINT_OVERRIDE_FORCE_DARK:
+                setTextColor(BB10_DARK_CLOCK_COLOR);
+                break;
+            default:
+                setTextColor(mNonAdaptedColor);
+                break;
+        }
+    }
+
+    /**
+     * Enables or disables BlackBerry 10 OS 10.3 center-clock typography (sans-serif-light,
+     * 60%-size baseline-aligned AM/PM in 12h mode, clean light digits in 24h mode).
+     */
+    public void setBB10StyleEnabled(boolean enabled) {
+        if (mBB10StyleEnabled == enabled) {
+            return;
+        }
+        if (enabled) {
+            if (mOriginalTypeface == null) {
+                mOriginalTypeface = getTypeface();
+            }
+            mBB10StyleEnabled = true;
+            setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+            reloadDimens();
+        } else {
+            mBB10StyleEnabled = false;
+            if (mOriginalTypeface != null) {
+                setTypeface(mOriginalTypeface);
+            }
+            reloadDimens();
+        }
+        mContentDescriptionFormatString = "";
+        mDateTimePatternGenerator = null;
+        updateClock(true);
+        updateClockVisibility();
+    }
+
+    /**
+     * Overrides status bar clock text tint for BB10 Peek / Quick Settings non-immersive chrome:
+     * {@code 0} = adaptive {@link #onDarkChanged}, {@code 1} = pure {@code #FFFFFF},
+     * {@code 2} = crisp dark {@code #181A1E}.
+     */
+    public void setBB10TintOverride(int mode) {
+        final int normalized =
+                (mode == BB10_TINT_OVERRIDE_FORCE_LIGHT || mode == BB10_TINT_OVERRIDE_FORCE_DARK)
+                        ? mode
+                        : BB10_TINT_OVERRIDE_NONE;
+        if (mBB10TintOverride == normalized) {
+            return;
+        }
+        mBB10TintOverride = normalized;
+        applyBB10EffectiveTextColor();
+    }
+
+    /**
+     * Forces pure white clock text while the BB10 Stage 2 pure-black Peek header is shown,
+     * restoring the real adaptive tint from {@link #onDarkChanged} when cleared.
+     */
+    public void setBB10ForceWhite(boolean forceWhite) {
+        setBB10TintOverride(
+                forceWhite ? BB10_TINT_OVERRIDE_FORCE_LIGHT : BB10_TINT_OVERRIDE_NONE);
     }
 
     // Update text color based when shade scrim changes color.
@@ -333,7 +474,19 @@ public class Clock extends TextView implements
     }
 
     private void reloadDimens() {
-        FontSizeUtils.updateFontSize(this, R.dimen.status_bar_clock_size);
+        if (mBB10StyleEnabled) {
+            final float desiredPx = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP, 16.5f, getResources().getDisplayMetrics());
+            final int sbHeight = SystemBarUtils.getStatusBarHeight(mContext);
+            final float maxPx = sbHeight > 0 ? sbHeight * 0.78f : desiredPx;
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, Math.min(desiredPx, maxPx));
+            if (mShouldApplyPadding) {
+                setPaddingRelative(0, 0, 0, 0);
+            }
+            return;
+        } else {
+            FontSizeUtils.updateFontSize(this, R.dimen.status_bar_clock_size);
+        }
 
         if (mShouldApplyPadding) {
             // Note: The padding for the clock in the shade is controlled by ShadeHeaderController
@@ -395,6 +548,45 @@ public class Clock extends TextView implements
     private CharSequence getSmallTime() {
         Context context = getContext();
         boolean is24 = DateFormat.is24HourFormat(context, mCurrentUserId);
+        if (mBB10StyleEnabled) {
+            Locale locale = context.getResources().getConfiguration().getLocales().get(0);
+            if (locale == null) {
+                locale = Locale.getDefault();
+            }
+            if (is24) {
+                SimpleDateFormat fmt = new SimpleDateFormat("HH:mm", locale);
+                fmt.setTimeZone(mCalendar.getTimeZone());
+                mContentDescriptionFormat = fmt;
+                return fmt.format(mCalendar.getTime());
+            } else {
+                SimpleDateFormat amPmFmt = new SimpleDateFormat("a", locale);
+                SimpleDateFormat digitFmt = new SimpleDateFormat("h:mm", locale);
+                amPmFmt.setTimeZone(mCalendar.getTimeZone());
+                digitFmt.setTimeZone(mCalendar.getTimeZone());
+                mContentDescriptionFormat = new SimpleDateFormat("a h:mm", locale);
+                mContentDescriptionFormat.setTimeZone(mCalendar.getTimeZone());
+                String amPm = amPmFmt.format(mCalendar.getTime());
+                String digits = digitFmt.format(mCalendar.getTime());
+                String lang = locale.getLanguage();
+                boolean amPmBefore = "zh".equalsIgnoreCase(lang)
+                        || "ja".equalsIgnoreCase(lang)
+                        || "ko".equalsIgnoreCase(lang);
+                SpannableStringBuilder formatted = new SpannableStringBuilder();
+                if (amPmBefore) {
+                    formatted.append(amPm);
+                    formatted.setSpan(new RelativeSizeSpan(0.52f), 0, amPm.length(),
+                            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    formatted.append("\u2009").append(digits);
+                } else {
+                    formatted.append(digits).append(" ");
+                    int start = formatted.length();
+                    formatted.append(amPm);
+                    formatted.setSpan(new RelativeSizeSpan(0.52f), start, formatted.length(),
+                            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                return formatted;
+            }
+        }
         if (mDateTimePatternGenerator == null) {
             // Despite its name, getInstance creates a cloned instance, so reuse the generator to
             // avoid unnecessary churn.
@@ -405,11 +597,15 @@ public class Clock extends TextView implements
         final char MAGIC1 = '\uEF00';
         final char MAGIC2 = '\uEF01';
 
-        final String formatSkeleton = mShowSeconds
+        final boolean showSeconds = mShowSeconds && !mBB10StyleEnabled;
+        final int effectiveAmPmStyle = mBB10StyleEnabled ? AM_PM_STYLE_SMALL : mAmPmStyle;
+        final String formatSkeleton = showSeconds
                 ? is24 ? "Hms" : "hms"
                 : is24 ? "Hm" : "hm";
         String format = mDateTimePatternGenerator.getBestPattern(formatSkeleton);
-        if (!format.equals(mContentDescriptionFormatString)) {
+        if (!format.equals(mContentDescriptionFormatString)
+                || mLastFormatBB10Style != mBB10StyleEnabled) {
+            mLastFormatBB10Style = mBB10StyleEnabled;
             mContentDescriptionFormatString = format;
             mContentDescriptionFormat = new SimpleDateFormat(format);
             /*
@@ -417,7 +613,7 @@ public class Clock extends TextView implements
              * add marker characters around it to let us find it again after
              * formatting and change its size.
              */
-            if (mAmPmStyle != AM_PM_STYLE_NORMAL) {
+            if (effectiveAmPmStyle != AM_PM_STYLE_NORMAL) {
                 int a = -1;
                 boolean quoted = false;
                 for (int i = 0; i < format.length(); i++) {
@@ -446,21 +642,28 @@ public class Clock extends TextView implements
         }
         String result = mClockFormat.format(mCalendar.getTime());
 
-        if (mAmPmStyle != AM_PM_STYLE_NORMAL) {
+        if (effectiveAmPmStyle != AM_PM_STYLE_NORMAL) {
             int magic1 = result.indexOf(MAGIC1);
             int magic2 = result.indexOf(MAGIC2);
             if (magic1 >= 0 && magic2 > magic1) {
                 SpannableStringBuilder formatted = new SpannableStringBuilder(result);
-                if (mAmPmStyle == AM_PM_STYLE_GONE) {
+                if (effectiveAmPmStyle == AM_PM_STYLE_GONE) {
                     formatted.delete(magic1, magic2 + 1);
                 } else {
-                    if (mAmPmStyle == AM_PM_STYLE_SMALL) {
-                        CharacterStyle style = new RelativeSizeSpan(0.7f);
+                    if (effectiveAmPmStyle == AM_PM_STYLE_SMALL) {
+                        float scale = mBB10StyleEnabled ? 0.52f : 0.7f;
+                        CharacterStyle style = new RelativeSizeSpan(scale);
                         formatted.setSpan(style, magic1, magic2,
                                 Spannable.SPAN_EXCLUSIVE_INCLUSIVE);
                     }
                     formatted.delete(magic2, magic2 + 1);
                     formatted.delete(magic1, magic1 + 1);
+                    if (mBB10StyleEnabled && magic1 == 0 && magic2 - 1 < formatted.length()) {
+                        char nextChar = formatted.charAt(magic2 - 1);
+                        if (!Character.isWhitespace(nextChar)) {
+                            formatted.insert(magic2 - 1, "\u2009");
+                        }
+                    }
                 }
                 return formatted;
             }

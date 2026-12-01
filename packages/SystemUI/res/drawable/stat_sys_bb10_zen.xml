@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Zinwa P26 Contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- BB10 Do Not Disturb / Zen -->
+    <path
+        android:pathData="M12,3.5 C7.31,3.5 3.5,7.31 3.5,12 C3.5,16.69 7.31,20.5 12,20.5 C16.69,20.5 20.5,16.69 20.5,12 C20.5,7.31 16.69,3.5 12,3.5 Z M7.5,10.9 H16.5 V13.1 H7.5 Z"
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd" />
+</vector>

@@ -17,6 +17,7 @@
 package com.android.systemui.statusbar.pipeline.wifi.ui.viewmodel
 
 import android.content.Context
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.dagger.qualifiers.Background
 import com.android.systemui.log.table.TableLogBuffer
@@ -56,6 +57,7 @@ constructor(
     interactor: WifiInteractor,
     @Background scope: CoroutineScope,
     wifiConstants: WifiConstants,
+    bb10UiModeRepository: BB10UiModeRepository,
 ) : WifiViewModelCommon {
     override val wifiIcon: StateFlow<WifiIcon> =
         combine(
@@ -63,9 +65,14 @@ constructor(
                 interactor.isDefault,
                 interactor.isForceHidden,
                 interactor.wifiNetwork,
-            ) { isEnabled, isDefault, isForceHidden, wifiNetwork ->
+                bb10UiModeRepository.isBB10UiEnabled,
+            ) { isEnabled, isDefault, isForceHidden, wifiNetwork, isBB10 ->
                 if (!isEnabled || isForceHidden || wifiNetwork is WifiNetworkModel.CarrierMerged) {
                     return@combine WifiIcon.Hidden
+                }
+
+                if (isBB10) {
+                    return@combine WifiIcon.fromModelBB10(wifiNetwork, context)
                 }
 
                 // Don't show any hotspot info in the status bar.

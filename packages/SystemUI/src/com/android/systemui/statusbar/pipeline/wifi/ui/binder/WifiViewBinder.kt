@@ -24,6 +24,7 @@ import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.android.app.tracing.coroutines.launchTraced as launch
+import com.android.systemui.bb10.BB10UiModeRepository
 import com.android.systemui.common.ui.binder.IconViewBinder
 import com.android.systemui.lifecycle.repeatWhenAttached
 import com.android.systemui.res.R
@@ -36,7 +37,9 @@ import com.android.systemui.statusbar.pipeline.wifi.ui.viewmodel.LocationBasedWi
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 
 /**
  * Binds a wifi icon in the status bar to its view-model.
@@ -113,22 +116,31 @@ object WifiViewBinder {
 
                 launch { decorTint.collect { tint -> dotView.setDecorColor(tint) } }
 
+                val isBB10Flow =
+                    BB10UiModeRepository.getInstanceOrNull()?.isBB10UiEnabled ?: flowOf(false)
+
                 launch {
-                    viewModel.isActivityInViewVisible.distinctUntilChanged().collect { visible ->
-                        activityInView.isVisible = visible
-                    }
+                    combine(viewModel.isActivityInViewVisible, isBB10Flow) { visible, isBB10 ->
+                            visible && !isBB10
+                        }
+                        .distinctUntilChanged()
+                        .collect { visible -> activityInView.isVisible = visible }
                 }
 
                 launch {
-                    viewModel.isActivityOutViewVisible.distinctUntilChanged().collect { visible ->
-                        activityOutView.isVisible = visible
-                    }
+                    combine(viewModel.isActivityOutViewVisible, isBB10Flow) { visible, isBB10 ->
+                            visible && !isBB10
+                        }
+                        .distinctUntilChanged()
+                        .collect { visible -> activityOutView.isVisible = visible }
                 }
 
                 launch {
-                    viewModel.isActivityContainerVisible.distinctUntilChanged().collect { visible ->
-                        activityContainerView.isVisible = visible
-                    }
+                    combine(viewModel.isActivityContainerVisible, isBB10Flow) { visible, isBB10 ->
+                            visible && !isBB10
+                        }
+                        .distinctUntilChanged()
+                        .collect { visible -> activityContainerView.isVisible = visible }
                 }
 
                 try {

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Zinwa P26 Contributors
+  SPDX-License-Identifier: Apache-2.0
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="14dp"
+    android:height="16dp"
+    android:viewportWidth="20"
+    android:viewportHeight="24">
+    <!-- BB10 Bluetooth Standby (ON & unconnected): angular rune in dim muted grey (#6E6E6E over black) -->
+    <path
+        android:pathData="M5.2,7.3 L14.8,16.2 L10.0,20.4 V3.6 L14.8,7.8 L5.2,16.7"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.62"
+        android:strokeWidth="1.85"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:fillColor="#00000000" />
+</vector>

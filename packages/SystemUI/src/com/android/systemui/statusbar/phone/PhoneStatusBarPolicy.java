@@ -38,6 +38,7 @@ import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.nfc.NfcAdapter;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
@@ -47,6 +48,8 @@ import android.os.UserManager;
 import android.provider.Settings.Global;
 import android.service.notification.ZenModeConfig;
 import android.telecom.TelecomManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
 import android.text.format.DateFormat;
 import android.util.Log;
 
@@ -54,6 +57,7 @@ import androidx.annotation.NonNull;
 import androidx.lifecycle.Observer;
 
 import com.android.internal.statusbar.StatusBarIcon;
+import com.android.systemui.bb10.BB10UiModeRepository;
 import com.android.systemui.broadcast.BroadcastDispatcher;
 import com.android.systemui.common.shared.model.Icon;
 import com.android.systemui.dagger.qualifiers.DisplayId;
@@ -135,6 +139,8 @@ public class PhoneStatusBarPolicy
     private final String mSlotScreenRecord;
     private final String mSlotConnectedDisplay;
     private final String mSlotFirewall;
+    private final String mSlotNfc;
+    private final String mSlotPhoneSignal;
     private final int mDisplayId;
     private final SharedPreferences mSharedPreferences;
     private final DateFormatUtil mDateFormatUtil;
@@ -169,6 +175,8 @@ public class PhoneStatusBarPolicy
     private final PrivacyLogger mPrivacyLogger;
     private final ZenModeInteractor mZenModeInteractor;
     private final ConnectivityManager mConnectivityManager;
+    private final BB10UiModeRepository mBB10UiModeRepository;
+    @Nullable private final SubscriptionManager mSubscriptionManager;
 
     private boolean mZenVisible;
     private boolean mVibrateVisible;
@@ -182,6 +190,18 @@ public class PhoneStatusBarPolicy
 
     private BluetoothController mBluetooth;
     private AlarmClockInfo mNextAlarm;
+    @Nullable private ZenModeInfo mLastMainActiveMode;
+    private boolean mHeadsetConnected;
+    private boolean mHeadsetHasMic;
+    private boolean mRotationLocked;
+
+    private final SubscriptionManager.OnSubscriptionsChangedListener mSubscriptionsChangedListener =
+            new SubscriptionManager.OnSubscriptionsChangedListener() {
+                @Override
+                public void onSubscriptionsChanged() {
+                    updateNoSim();
+                }
+            };
 
     @Inject
     public PhoneStatusBarPolicy(Context context, StatusBarIconController iconController,
@@ -205,7 +225,8 @@ public class PhoneStatusBarPolicy
             PrivacyLogger privacyLogger,
             ConnectedDisplayInteractor connectedDisplayInteractor,
             ZenModeInteractor zenModeInteractor,
-            JavaAdapter javaAdapter
+            JavaAdapter javaAdapter,
+            BB10UiModeRepository bb10UiModeRepository
     ) {
         mContext = context;
         mIconController = iconController;
@@ -238,6 +259,8 @@ public class PhoneStatusBarPolicy
         mZenModeInteractor = zenModeInteractor;
         mJavaAdapter = javaAdapter;
         mConnectivityManager = context.getSystemService(ConnectivityManager.class);
+        mBB10UiModeRepository = bb10UiModeRepository;
+        mSubscriptionManager = context.getSystemService(SubscriptionManager.class);
 
         mSlotConnectedDisplay = resources.getString(
                 com.android.internal.R.string.status_bar_connected_display);
@@ -260,6 +283,9 @@ public class PhoneStatusBarPolicy
         mSlotScreenRecord = resources.getString(
                 com.android.internal.R.string.status_bar_screen_record);
         mSlotFirewall = resources.getString(R.string.status_bar_firewall_slot);
+        mSlotNfc = resources.getString(com.android.internal.R.string.status_bar_nfc);
+        mSlotPhoneSignal = resources.getString(
+                com.android.internal.R.string.status_bar_phone_signal);
 
         mDisplayId = displayId;
         mSharedPreferences = sharedPreferences;
@@ -273,6 +299,8 @@ public class PhoneStatusBarPolicy
 
         filter.addAction(AudioManager.ACTION_HEADSET_PLUG);
         filter.addAction(Intent.ACTION_SIM_STATE_CHANGED);
+        filter.addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED);
+        filter.addAction(NfcAdapter.ACTION_ADAPTER_STATE_CHANGED);
         filter.addAction(TelecomManager.ACTION_CURRENT_TTY_MODE_CHANGED);
         filter.addAction(Intent.ACTION_MANAGED_PROFILE_AVAILABLE);
         filter.addAction(Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE);
@@ -295,19 +323,26 @@ public class PhoneStatusBarPolicy
         updateBluetooth();
 
         // Alarm clock
-        mIconController.setIcon(mSlotAlarmClock, R.drawable.stat_sys_alarm, null);
+        mIconController.setIcon(mSlotAlarmClock,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_alarm : R.drawable.stat_sys_alarm,
+                null);
         mIconController.setIconVisibility(mSlotAlarmClock, false);
 
         // zen
-        mIconController.setIcon(mSlotZen, R.drawable.stat_sys_dnd, null);
+        mIconController.setIcon(mSlotZen,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_zen : R.drawable.stat_sys_dnd, null);
         mIconController.setIconVisibility(mSlotZen, false);
 
         // vibrate
-        mIconController.setIcon(mSlotVibrate, R.drawable.stat_sys_ringer_vibrate,
+        mIconController.setIcon(mSlotVibrate,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_ringer_vibrate
+                        : R.drawable.stat_sys_ringer_vibrate,
                 mResources.getString(R.string.accessibility_ringer_vibrate));
         mIconController.setIconVisibility(mSlotVibrate, false);
         // mute
-        mIconController.setIcon(mSlotMute, R.drawable.stat_sys_ringer_silent,
+        mIconController.setIcon(mSlotMute,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_ringer_silent
+                        : R.drawable.stat_sys_ringer_silent,
                 mResources.getString(R.string.accessibility_ringer_silent));
         mIconController.setIconVisibility(mSlotMute, false);
         updateVolumeZen();
@@ -318,7 +353,8 @@ public class PhoneStatusBarPolicy
         mIconController.setIconVisibility(mSlotConnectedDisplay, false);
 
         // hotspot
-        mIconController.setIcon(mSlotHotspot, R.drawable.stat_sys_hotspot,
+        mIconController.setIcon(mSlotHotspot,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_hotspot : R.drawable.stat_sys_hotspot,
                 mResources.getString(R.string.accessibility_status_bar_hotspot));
         mIconController.setIconVisibility(mSlotHotspot, mHotspot.isHotspotEnabled());
 
@@ -346,9 +382,33 @@ public class PhoneStatusBarPolicy
                 cameraDesc);
         mIconController.setIconVisibility(mSlotCamera, false);
 
-        mIconController.setIcon(mSlotLocation, LOCATION_STATUS_ICON_ID,
+        mIconController.setIcon(mSlotLocation,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_location : LOCATION_STATUS_ICON_ID,
                 mResources.getString(R.string.accessibility_location_active));
         mIconController.setIconVisibility(mSlotLocation, false);
+        if (isBB10Enabled() || !mPrivacyItemController.getLocationAvailable()) {
+            updateLocationFromController();
+        }
+
+        // NFC (shown on left cluster in BB10 mode when NFC radio is enabled)
+        mIconController.setIcon(mSlotNfc, R.drawable.stat_sys_bb10_nfc,
+                mResources.getString(R.string.bb10_accessibility_nfc_on));
+        mIconController.setIconVisibility(mSlotNfc, false);
+        updateNfc();
+
+        // BB10 No-SIM indicator (shown on right cluster in BB10 mode when Airplane OFF & 0 SIMs)
+        mIconController.setIcon(mSlotPhoneSignal, R.drawable.stat_sys_bb10_no_sim,
+                mResources.getString(R.string.bb10_accessibility_no_sim));
+        mIconController.setIconVisibility(mSlotPhoneSignal, false);
+        if (mSubscriptionManager != null) {
+            try {
+                mSubscriptionManager.addOnSubscriptionsChangedListener(
+                        mMainExecutor, mSubscriptionsChangedListener);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to register OnSubscriptionsChangedListener", e);
+            }
+        }
+        updateNoSim();
 
         // sensors off
         mIconController.setIcon(mSlotSensorsOff, R.drawable.stat_sys_sensors_off,
@@ -383,6 +443,8 @@ public class PhoneStatusBarPolicy
         mJavaAdapter.alwaysCollectFlow(mConnectedDisplayInteractor.getConnectedDisplayState(),
                 this::onConnectedDisplayAvailabilityChanged);
 
+        mBB10UiModeRepository.addListener(enabled -> mHandler.post(this::onBB10UiModeChanged));
+
         mCommandQueue.addCallback(this);
     }
 
@@ -393,19 +455,26 @@ public class PhoneStatusBarPolicy
     }
 
     private void onMainActiveModeChanged(@Nullable ZenModeInfo mainActiveMode) {
+        mLastMainActiveMode = mainActiveMode;
         boolean visible = mainActiveMode != null;
         if (visible) {
-            // Shape=FIXED_SPACE because mode icons can be from 3P packages and may not be square;
-            // we don't want to allow apps to set incredibly wide icons and take up too much space
-            // in the status bar.
-            Icon.Loaded icon = mainActiveMode.getIcon();
-            mIconController.setResourceIcon(mSlotZen,
-                    icon.getPackageName(),
-                    icon.getResId(),
-                    icon.getDrawable(),
-                    mResources.getString(R.string.active_mode_content_description,
-                            mainActiveMode.getName()),
-                    StatusBarIcon.Shape.FIXED_SPACE);
+            if (isBB10Enabled()) {
+                mIconController.setIcon(mSlotZen, R.drawable.stat_sys_bb10_zen,
+                        mResources.getString(R.string.active_mode_content_description,
+                                mainActiveMode.getName()));
+            } else {
+                // Shape=FIXED_SPACE because mode icons can be from 3P packages and may not be
+                // square; we don't want to allow apps to set incredibly wide icons and take up
+                // too much space in the status bar.
+                Icon.Loaded icon = mainActiveMode.getIcon();
+                mIconController.setResourceIcon(mSlotZen,
+                        icon.getPackageName(),
+                        icon.getResId(),
+                        icon.getDrawable(),
+                        mResources.getString(R.string.active_mode_content_description,
+                                mainActiveMode.getName()),
+                        StatusBarIcon.Shape.FIXED_SPACE);
+            }
         }
         if (visible != mZenVisible) {
             mIconController.setIconVisibility(mSlotZen, visible);
@@ -432,8 +501,10 @@ public class PhoneStatusBarPolicy
         final boolean hasAlarm = alarm != null && alarm.getTriggerTime() > 0;
         int zen = mZenController.getZen();
         final boolean zenNone = zen == Global.ZEN_MODE_NO_INTERRUPTIONS;
-        mIconController.setIcon(mSlotAlarmClock, zenNone ? R.drawable.stat_sys_alarm_dim
-                : R.drawable.stat_sys_alarm, buildAlarmContentDescription());
+        int iconId = isBB10Enabled()
+                ? R.drawable.stat_sys_bb10_alarm
+                : (zenNone ? R.drawable.stat_sys_alarm_dim : R.drawable.stat_sys_alarm);
+        mIconController.setIcon(mSlotAlarmClock, iconId, buildAlarmContentDescription());
         mIconController.setIconVisibility(mSlotAlarmClock, mCurrentUserSetup && hasAlarm);
     }
 
@@ -471,6 +542,15 @@ public class PhoneStatusBarPolicy
             }
         }
 
+        mIconController.setIcon(mSlotVibrate,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_ringer_vibrate
+                        : R.drawable.stat_sys_ringer_vibrate,
+                mResources.getString(R.string.accessibility_ringer_vibrate));
+        mIconController.setIcon(mSlotMute,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_ringer_silent
+                        : R.drawable.stat_sys_ringer_silent,
+                mResources.getString(R.string.accessibility_ringer_silent));
+
         if (vibrateVisible != mVibrateVisible) {
             mIconController.setIconVisibility(mSlotVibrate, vibrateVisible);
             mVibrateVisible = vibrateVisible;
@@ -500,9 +580,23 @@ public class PhoneStatusBarPolicy
                 mResources.getString(R.string.accessibility_quick_settings_bluetooth_on);
         boolean bluetoothVisible = false;
         if (mBluetooth != null) {
-            if (mBluetooth.isBluetoothConnected()
+            boolean connected = mBluetooth.isBluetoothConnected()
                     && (mBluetooth.isBluetoothAudioActive()
-                    || !mBluetooth.isBluetoothAudioProfileOnly())) {
+                    || !mBluetooth.isBluetoothAudioProfileOnly());
+            if (isBB10Enabled()) {
+                if (mBluetooth.isBluetoothEnabled()) {
+                    bluetoothVisible = true;
+                    if (connected) {
+                        iconId = R.drawable.stat_sys_bb10_bluetooth_connected;
+                        contentDescription = mResources.getString(
+                                R.string.accessibility_bluetooth_connected);
+                    } else {
+                        iconId = R.drawable.stat_sys_bb10_bluetooth_standby;
+                        contentDescription = mResources.getString(
+                                R.string.accessibility_quick_settings_bluetooth_on);
+                    }
+                }
+            } else if (connected) {
                 int batteryLevel = mBluetooth.getBatteryLevel();
                 if (batteryLevel == 100) {
                     iconId = R.drawable.stat_sys_data_bluetooth_connected_battery_9;
@@ -727,6 +821,9 @@ public class PhoneStatusBarPolicy
     private final HotspotController.Callback mHotspotCallback = new HotspotController.Callback() {
         @Override
         public void onHotspotChanged(boolean enabled, int numDevices) {
+            mIconController.setIcon(mSlotHotspot,
+                    isBB10Enabled() ? R.drawable.stat_sys_bb10_hotspot : R.drawable.stat_sys_hotspot,
+                    mResources.getString(R.string.accessibility_status_bar_hotspot));
             mIconController.setIconVisibility(mSlotHotspot, enabled);
         }
     };
@@ -783,10 +880,16 @@ public class PhoneStatusBarPolicy
 
     @Override
     public void onRotationLockStateChanged(boolean rotationLocked, boolean affordanceVisible) {
+        mRotationLocked = rotationLocked;
         boolean portrait = RotationLockTile.isCurrentOrientationLockPortrait(
                 mRotationLockController, mResources);
         if (rotationLocked) {
-            if (portrait) {
+            if (isBB10Enabled()) {
+                mIconController.setIcon(mSlotRotate, R.drawable.stat_sys_bb10_rotate,
+                        mResources.getString(portrait
+                                ? R.string.accessibility_rotation_lock_on_portrait
+                                : R.string.accessibility_rotation_lock_on_landscape));
+            } else if (portrait) {
                 mIconController.setIcon(mSlotRotate, R.drawable.stat_sys_rotate_portrait,
                         mResources.getString(R.string.accessibility_rotation_lock_on_portrait));
             } else {
@@ -800,14 +903,21 @@ public class PhoneStatusBarPolicy
     }
 
     private void updateHeadsetPlug(Intent intent) {
-        boolean connected = intent.getIntExtra("state", 0) != 0;
-        boolean hasMic = intent.getIntExtra("microphone", 0) != 0;
-        if (connected) {
-            String contentDescription = mResources.getString(hasMic
+        mHeadsetConnected = intent.getIntExtra("state", 0) != 0;
+        mHeadsetHasMic = intent.getIntExtra("microphone", 0) != 0;
+        updateHeadsetIcon();
+    }
+
+    private void updateHeadsetIcon() {
+        if (mHeadsetConnected) {
+            String contentDescription = mResources.getString(mHeadsetHasMic
                     ? R.string.accessibility_status_bar_headset
                     : R.string.accessibility_status_bar_headphones);
-            mIconController.setIcon(mSlotHeadset, hasMic ? R.drawable.stat_sys_headset_mic
-                    : R.drawable.stat_sys_headset, contentDescription);
+            int iconId = isBB10Enabled()
+                    ? R.drawable.stat_sys_bb10_headset
+                    : (mHeadsetHasMic ? R.drawable.stat_sys_headset_mic
+                            : R.drawable.stat_sys_headset);
+            mIconController.setIcon(mSlotHeadset, iconId, contentDescription);
             mIconController.setIconVisibility(mSlotHeadset, true);
         } else {
             mIconController.setIconVisibility(mSlotHeadset, false);
@@ -862,17 +972,97 @@ public class PhoneStatusBarPolicy
 
     @Override
     public void onLocationActiveChanged(boolean active) {
-        if (!mPrivacyItemController.getLocationAvailable()) {
+        if (isBB10Enabled() || !mPrivacyItemController.getLocationAvailable()) {
             updateLocationFromController();
         }
     }
 
     // Updates the status view based on the current state of location requests.
     private void updateLocationFromController() {
+        mIconController.setIcon(mSlotLocation,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_location : LOCATION_STATUS_ICON_ID,
+                mResources.getString(R.string.accessibility_location_active));
         if (mLocationController.isLocationActive()) {
             mIconController.setIconVisibility(mSlotLocation, true);
         } else {
             mIconController.setIconVisibility(mSlotLocation, false);
+        }
+    }
+
+    private boolean isBB10Enabled() {
+        return mBB10UiModeRepository != null && mBB10UiModeRepository.isEnabledNow();
+    }
+
+    private void onBB10UiModeChanged() {
+        updateBluetooth();
+        updateNfc();
+        updateNoSim();
+        updateVolumeZen();
+        onMainActiveModeChanged(mLastMainActiveMode);
+        mIconController.setIcon(mSlotHotspot,
+                isBB10Enabled() ? R.drawable.stat_sys_bb10_hotspot : R.drawable.stat_sys_hotspot,
+                mResources.getString(R.string.accessibility_status_bar_hotspot));
+        mIconController.setIconVisibility(mSlotHotspot, mHotspot.isHotspotEnabled());
+        onRotationLockStateChanged(mRotationLocked, false);
+        updateHeadsetIcon();
+        if (isBB10Enabled() || !mPrivacyItemController.getLocationAvailable()) {
+            updateLocationFromController();
+        } else {
+            mIconController.setIcon(mSlotLocation, LOCATION_STATUS_ICON_ID,
+                    mResources.getString(R.string.accessibility_location_active));
+            mIconController.setIconVisibility(mSlotLocation, false);
+        }
+    }
+
+    private void updateNfc() {
+        boolean nfcEnabled = false;
+        try {
+            NfcAdapter adapter = NfcAdapter.getDefaultAdapter(mContext);
+            nfcEnabled = adapter != null && adapter.isEnabled();
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to query NfcAdapter state", e);
+        }
+        updateNfcVisibility(nfcEnabled);
+    }
+
+    private void updateNfc(int adapterState) {
+        boolean nfcEnabled = adapterState == NfcAdapter.STATE_ON;
+        updateNfcVisibility(nfcEnabled);
+    }
+
+    private void updateNfcVisibility(boolean nfcEnabled) {
+        boolean visible = isBB10Enabled() && nfcEnabled;
+        mIconController.setIcon(mSlotNfc, R.drawable.stat_sys_bb10_nfc,
+                mResources.getString(R.string.bb10_accessibility_nfc_on));
+        mIconController.setIconVisibility(mSlotNfc, visible);
+    }
+
+    private void updateNoSim() {
+        if (!isBB10Enabled()) {
+            mIconController.setIconVisibility(mSlotPhoneSignal, false);
+            return;
+        }
+        boolean hasTelephony = mContext.getPackageManager()
+                .hasSystemFeature(PackageManager.FEATURE_TELEPHONY);
+        boolean airplaneOn = Global.getInt(
+                mContext.getContentResolver(), Global.AIRPLANE_MODE_ON, 0) != 0;
+        boolean showNoSim = hasTelephony && !airplaneOn && !hasActiveSimSubscription();
+        mIconController.setIcon(mSlotPhoneSignal, R.drawable.stat_sys_bb10_no_sim,
+                mResources.getString(R.string.bb10_accessibility_no_sim));
+        mIconController.setIconVisibility(mSlotPhoneSignal, showNoSim);
+    }
+
+    private boolean hasActiveSimSubscription() {
+        if (mSubscriptionManager == null) {
+            return false;
+        }
+        try {
+            List<SubscriptionInfo> activeSubs =
+                    mSubscriptionManager.getActiveSubscriptionInfoList();
+            return activeSubs != null && !activeSubs.isEmpty();
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to query active SIM subscriptions", e);
+            return false;
         }
     }
 
@@ -886,6 +1076,14 @@ public class PhoneStatusBarPolicy
                     if (intent.getBooleanExtra(Intent.EXTRA_REBROADCAST_ON_UNLOCK, false)) {
                         break;
                     }
+                    updateNoSim();
+                    break;
+                case Intent.ACTION_AIRPLANE_MODE_CHANGED:
+                    updateNoSim();
+                    break;
+                case NfcAdapter.ACTION_ADAPTER_STATE_CHANGED:
+                    updateNfc(intent.getIntExtra(
+                            NfcAdapter.EXTRA_ADAPTER_STATE, NfcAdapter.STATE_OFF));
                     break;
                 case TelecomManager.ACTION_CURRENT_TTY_MODE_CHANGED:
                     updateTTY(intent.getIntExtra(TelecomManager.EXTRA_CURRENT_TTY_MODE,

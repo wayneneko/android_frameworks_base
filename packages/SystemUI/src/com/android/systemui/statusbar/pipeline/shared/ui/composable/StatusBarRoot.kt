@@ -17,6 +17,7 @@
 package com.android.systemui.statusbar.pipeline.shared.ui.composable
 
 import android.content.Context
+import android.graphics.Color as AndroidColor
 import android.graphics.Rect
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.MutableIntState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,11 +66,21 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.android.compose.modifiers.thenIf
 import com.android.compose.theme.PlatformTheme
 import com.android.compose.theme.colorAttr
 import com.android.systemui.Flags
+import com.android.systemui.bb10.BB10PeekStatusBarController
+import com.android.systemui.bb10.BB10ShadeStatusBarState
+import com.android.systemui.bb10.BB10StatusBarTintOverride
+import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.statusbar.BB10PeekDateBarView
+import com.android.systemui.bb10.statusbar.BB10PeekOverrideDarkIconDispatcher
+import com.android.systemui.bb10.statusbar.BB10StatusBarBattery
+import com.android.systemui.bb10.statusbar.BB10StatusBarSlots
 import com.android.systemui.clock.ClockModernization
 import com.android.systemui.clock.ui.composable.Clock
 import com.android.systemui.clock.ui.viewmodel.AmPmStyle
@@ -124,11 +136,15 @@ import com.android.systemui.statusbar.systemstatusicons.domain.interactor.System
 import com.android.systemui.statusbar.systemstatusicons.ui.compose.SystemStatusIcons
 import com.android.systemui.statusbar.systemstatusicons.ui.viewmodel.SystemStatusIconsViewModel
 import com.android.systemui.statusbar.ui.viewmodel.StatusBarRegionSamplingViewModel
+import com.android.systemui.statusbar.window.StatusBarWindowControllerStore
 import com.android.systemui.util.boundsOnScreen
 import javax.inject.Inject
 import kotlin.math.abs
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
 /** Factory to simplify the dependency management for [StatusBarRoot] */
 @PerDisplaySingleton
@@ -149,6 +165,9 @@ constructor(
     @DisplayAware private val headlineViewModelFactory: HeadlineViewModel.Factory,
     private val statusBarRegionSamplingViewModelFactory: StatusBarRegionSamplingViewModel.Factory,
     private val shadeWindowRootView: WindowRootView,
+    private val bb10UiModeRepository: BB10UiModeRepository,
+    private val bb10PeekStatusBarController: BB10PeekStatusBarController,
+    private val statusBarWindowControllerStore: StatusBarWindowControllerStore,
 ) {
     fun create(root: ViewGroup, andThen: (ViewGroup) -> Unit): ComposeView {
         val composeView = ComposeView(root.context)
@@ -172,6 +191,9 @@ constructor(
                         eventAnimationInteractor = eventAnimationInteractor,
                         statusBarRegionSamplingViewModelFactory =
                             statusBarRegionSamplingViewModelFactory,
+                        bb10UiModeRepository = bb10UiModeRepository,
+                        bb10PeekStatusBarController = bb10PeekStatusBarController,
+                        statusBarWindowControllerStore = statusBarWindowControllerStore,
                         onViewCreated = andThen,
                         modifier = Modifier.sysUiResTagContainer(),
                     )
@@ -210,6 +232,9 @@ fun StatusBarRoot(
     darkIconDispatcher: DarkIconDispatcher,
     eventAnimationInteractor: SystemStatusEventAnimationInteractor,
     statusBarRegionSamplingViewModelFactory: StatusBarRegionSamplingViewModel.Factory,
+    bb10UiModeRepository: BB10UiModeRepository,
+    bb10PeekStatusBarController: BB10PeekStatusBarController,
+    statusBarWindowControllerStore: StatusBarWindowControllerStore,
     onViewCreated: (ViewGroup) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -230,7 +255,7 @@ fun StatusBarRoot(
         } else {
             null
         }
-    var touchableExclusionRegionDisposableHandle: DisposableHandle? = null
+    val cleanupRefs = remember { StatusBarRootCleanupRefs() }
 
     val touchSlop = LocalViewConfiguration.current.touchSlop
 
@@ -268,10 +293,11 @@ fun StatusBarRoot(
                     statusBarViewModel = statusBarViewModel,
                     iconViewStore = iconViewStore,
                     appHandlesViewModel = appHandlesViewModel,
+                    bb10UiModeRepository = bb10UiModeRepository,
                     context = context,
                 )
 
-                touchableExclusionRegionDisposableHandle =
+                cleanupRefs.touchableExclusionRegionDisposableHandle =
                     HomeStatusBarTouchExclusionRegionBinder.bind(
                         phoneStatusBarView,
                         appHandlesViewModel,
@@ -287,6 +313,15 @@ fun StatusBarRoot(
                         R.id.notificationIcons
                     )
 
+                val peekOverrideDispatcher =
+                    BB10PeekOverrideDarkIconDispatcher(darkIconDispatcher).also {
+                        cleanupRefs.bb10PeekOverrideDispatcher = it
+                    }
+                val batteryTintOverrideFlow = MutableStateFlow(BB10StatusBarTintOverride.NONE)
+
+                val leftBlockedSlots =
+                    BB10StatusBarSlots.getLeftClusterBlockedSlots(context.resources).toList()
+
                 // If the flag is enabled, create and add a compose section to the end
                 // of the system_icons container
                 if (SystemStatusIconsInCompose.isEnabled) {
@@ -294,21 +329,41 @@ fun StatusBarRoot(
                         View.GONE
                     addEndSideComposable(phoneStatusBarView, statusBarViewModel)
                 } else {
+                    val commSlots = BB10StatusBarSlots.getCommunicationSlots(context.resources)
+
                     val statusIconContainer =
                         phoneStatusBarView.requireViewById<StatusIconContainer>(R.id.statusIcons)
                     val darkIconManager =
                         darkIconManagerFactory.create(
                             statusIconContainer,
                             StatusBarLocation.HOME,
-                            darkIconDispatcher,
+                            peekOverrideDispatcher,
                         )
 
-                    HomeStatusBarIconBlockListBinder.bind(
-                        statusIconContainer,
-                        darkIconManager,
-                        statusBarViewModel.iconBlockList,
-                        iconController,
-                    )
+                    statusIconContainer.repeatWhenAttached {
+                        iconController.addIconGroup(darkIconManager)
+                        try {
+                            repeatOnLifecycle(Lifecycle.State.CREATED) {
+                                combine(
+                                        statusBarViewModel.iconBlockList,
+                                        bb10UiModeRepository.isBB10UiEnabled,
+                                    ) { blockList, isBB10 ->
+                                        blockList to isBB10
+                                    }
+                                    .collect { (blockList, isBB10) ->
+                                        statusIconContainer.setBB10WifiFirstOrder(isBB10)
+                                        if (isBB10) {
+                                            darkIconManager.setSlotFilter(blockList, commSlots)
+                                        } else {
+                                            darkIconManager.setSlotFilter(blockList, null)
+                                        }
+                                    }
+                            }
+                        } finally {
+                            statusIconContainer.setBB10WifiFirstOrder(false)
+                            iconController.removeIconGroup(darkIconManager)
+                        }
+                    }
 
                     if (NewStatusBarIcons.isEnabled) {
                         addBatteryComposable(phoneStatusBarView, statusBarViewModel)
@@ -316,6 +371,206 @@ fun StatusBarRoot(
                         SystemStatusIconsLayoutHelper.configurePaddingForNewStatusBarIcons(
                             phoneStatusBarView.requireViewById(R.id.statusIcons)
                         )
+                    }
+                }
+
+                // BB10 dedicated left status icons cluster + far-left battery composable
+                // (bound unconditionally outside SystemStatusIconsInCompose branching)
+                val bb10LeftStatusIcons =
+                    phoneStatusBarView.requireViewById<StatusIconContainer>(
+                        R.id.bb10_left_status_icons
+                    )
+                bb10LeftStatusIcons.addIgnoredSlots(leftBlockedSlots)
+                val bb10LeftDarkIconManager =
+                    darkIconManagerFactory.create(
+                        bb10LeftStatusIcons,
+                        StatusBarLocation.HOME,
+                        peekOverrideDispatcher,
+                    )
+                bb10LeftStatusIcons.repeatWhenAttached {
+                    var isGroupAttached = false
+                    try {
+                        repeatOnLifecycle(Lifecycle.State.CREATED) {
+                            bb10UiModeRepository.isBB10UiEnabled.collect { isBB10 ->
+                                if (isBB10) {
+                                    if (!isGroupAttached) {
+                                        // Set filter before attaching while mController is null
+                                        // so addIconGroup registers once with the exact BB10
+                                        // left-cluster blocklist (non-comms icons beside battery).
+                                        bb10LeftDarkIconManager.setSlotFilter(
+                                            leftBlockedSlots,
+                                            null,
+                                        )
+                                        iconController.addIconGroup(bb10LeftDarkIconManager)
+                                        isGroupAttached = true
+                                    }
+                                } else if (isGroupAttached) {
+                                    iconController.removeIconGroup(bb10LeftDarkIconManager)
+                                    isGroupAttached = false
+                                }
+                            }
+                        }
+                    } finally {
+                        if (isGroupAttached) {
+                            iconController.removeIconGroup(bb10LeftDarkIconManager)
+                            isGroupAttached = false
+                        }
+                    }
+                }
+
+                addBB10BatteryComposable(
+                    phoneStatusBarView = phoneStatusBarView,
+                    statusBarViewModel = statusBarViewModel,
+                    bb10UiModeRepository = bb10UiModeRepository,
+                    bb10PeekStatusBarController = bb10PeekStatusBarController,
+                    tintOverrideFlow = batteryTintOverrideFlow,
+                )
+
+                // Wire 2-row pure black Peek Date Header window expansion & non-immersive QS chrome
+                val statusBarWindowController =
+                    statusBarWindowControllerStore.forDisplay(context.displayId)
+                val row1BlackBackdrop =
+                    phoneStatusBarView.requireViewById<View>(R.id.bb10_peek_row1_backdrop)
+                val batterySlotView =
+                    phoneStatusBarView.requireViewById<View>(R.id.bb10_battery_slot)
+                val centerClockView = phoneStatusBarView.findViewById<Clock>(R.id.clock_center)
+                val applyTintOverride: (BB10StatusBarTintOverride) -> Unit = { mode ->
+                    peekOverrideDispatcher.setTintOverride(mode)
+                    val clockMode =
+                        when (mode) {
+                            BB10StatusBarTintOverride.NONE -> Clock.BB10_TINT_OVERRIDE_NONE
+                            BB10StatusBarTintOverride.FORCE_LIGHT_CONTENT ->
+                                Clock.BB10_TINT_OVERRIDE_FORCE_LIGHT
+                            BB10StatusBarTintOverride.FORCE_DARK_CONTENT ->
+                                Clock.BB10_TINT_OVERRIDE_FORCE_DARK
+                        }
+                    centerClockView?.setBB10TintOverride(clockMode)
+                    batteryTintOverrideFlow.value = mode
+                }
+                val peekDateBarView =
+                    BB10PeekDateBarView(
+                            context = context,
+                            statusBarWindowController = statusBarWindowController,
+                            phoneStatusBarView = phoneStatusBarView,
+                            row1BlackBackdrop = row1BlackBackdrop,
+                            batteryAnchorProvider = { batterySlotView },
+                            onForceWhiteChanged = { forceWhite ->
+                                applyTintOverride(
+                                    if (forceWhite) {
+                                        BB10StatusBarTintOverride.FORCE_LIGHT_CONTENT
+                                    } else {
+                                        BB10StatusBarTintOverride.NONE
+                                    }
+                                )
+                            },
+                        )
+                        .also { cleanupRefs.bb10PeekDateBarView = it }
+
+                val applyShadeStatusBarState: (BB10ShadeStatusBarState, Boolean) -> Unit =
+                    { shadeState, isBB10 ->
+                        val effectiveActive = isBB10 && shadeState.active
+                        peekDateBarView.setShadeOverrideActive(effectiveActive)
+                        if (effectiveActive) {
+                            row1BlackBackdrop.setBackgroundColor(shadeState.panelBgArgb)
+                            row1BlackBackdrop.alpha = 1f
+                            row1BlackBackdrop.visibility = View.VISIBLE
+                            applyTintOverride(
+                                if (shadeState.isDarkTheme) {
+                                    BB10StatusBarTintOverride.FORCE_LIGHT_CONTENT
+                                } else {
+                                    BB10StatusBarTintOverride.FORCE_DARK_CONTENT
+                                }
+                            )
+                        } else {
+                            statusBarWindowController?.setBB10ShadeStatusBarVisible(false)
+                            row1BlackBackdrop.setBackgroundColor(AndroidColor.BLACK)
+                            if (!peekDateBarView.isShowingHeaderNow) {
+                                row1BlackBackdrop.alpha = 0f
+                                row1BlackBackdrop.visibility = View.GONE
+                                applyTintOverride(BB10StatusBarTintOverride.NONE)
+                            }
+                        }
+                    }
+
+                val peekListener =
+                    BB10PeekStatusBarController.Listener { peekState ->
+                        peekDateBarView.onPeekStateChanged(
+                            peekState,
+                            bb10UiModeRepository.isEnabledNow,
+                        )
+                    }
+                val modeListener =
+                    BB10UiModeRepository.Listener { isBB10 ->
+                        applyShadeStatusBarState(
+                            bb10PeekStatusBarController.currentShadeStatusBarState,
+                            isBB10,
+                        )
+                        peekDateBarView.onPeekStateChanged(
+                            bb10PeekStatusBarController.currentState,
+                            isBB10,
+                        )
+                    }
+                val shadeListener =
+                    BB10PeekStatusBarController.ShadeListener { shadeState ->
+                        applyShadeStatusBarState(shadeState, bb10UiModeRepository.isEnabledNow)
+                    }
+                bb10PeekStatusBarController.addListener(peekListener)
+                bb10UiModeRepository.addListener(modeListener)
+                bb10PeekStatusBarController.addShadeListener(shadeListener)
+                cleanupRefs.bb10ShadeListenerDisposableHandle = DisposableHandle {
+                    bb10PeekStatusBarController.removeListener(peekListener)
+                    bb10UiModeRepository.removeListener(modeListener)
+                    bb10PeekStatusBarController.removeShadeListener(shadeListener)
+                }
+                applyShadeStatusBarState(
+                    bb10PeekStatusBarController.currentShadeStatusBarState,
+                    bb10UiModeRepository.isEnabledNow,
+                )
+                peekDateBarView.onPeekStateChanged(
+                    bb10PeekStatusBarController.currentState,
+                    bb10UiModeRepository.isEnabledNow,
+                )
+
+                statusBarWindowController?.addViewToWindow(
+                    peekDateBarView,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+
+                phoneStatusBarView.repeatWhenAttached {
+                    try {
+                        // Must collect in CREATED (not STARTED): StatusBarWindowView's
+                        // ViewLifecycleOwner drops to CREATED whenever an immersive fullscreen app
+                        // hides the status bar, so waiting for STARTED would deadlock unhiding!
+                        repeatOnLifecycle(Lifecycle.State.CREATED) {
+                            launch {
+                                combine(
+                                        bb10PeekStatusBarController.state,
+                                        bb10UiModeRepository.isBB10UiEnabled,
+                                    ) { peekState, isBB10 ->
+                                        peekState to isBB10
+                                    }
+                                    .collect { (peekState, isBB10) ->
+                                        peekDateBarView.onPeekStateChanged(peekState, isBB10)
+                                    }
+                            }
+                            launch {
+                                combine(
+                                        bb10PeekStatusBarController.shadeStatusBarState,
+                                        bb10UiModeRepository.isBB10UiEnabled,
+                                    ) { shadeState, isBB10 ->
+                                        shadeState to isBB10
+                                    }
+                                    .collect { (shadeState, isBB10) ->
+                                        applyShadeStatusBarState(shadeState, isBB10)
+                                    }
+                            }
+                        }
+                    } finally {
+                        applyShadeStatusBarState(BB10ShadeStatusBarState(), false)
+                        peekDateBarView.snapCollapsedImmediate()
                     }
                 }
 
@@ -378,7 +633,16 @@ fun StatusBarRoot(
                     .thenIf(headlineViewModel != null) {
                         Modifier.drawWithHeadlineScrim(headlineViewModel!!)
                     },
-            onRelease = { touchableExclusionRegionDisposableHandle?.dispose() },
+            onRelease = {
+                cleanupRefs.touchableExclusionRegionDisposableHandle?.dispose()
+                cleanupRefs.touchableExclusionRegionDisposableHandle = null
+                cleanupRefs.bb10ShadeListenerDisposableHandle?.dispose()
+                cleanupRefs.bb10ShadeListenerDisposableHandle = null
+                cleanupRefs.bb10PeekDateBarView?.cleanup()
+                cleanupRefs.bb10PeekDateBarView = null
+                cleanupRefs.bb10PeekOverrideDispatcher?.stop()
+                cleanupRefs.bb10PeekOverrideDispatcher = null
+            },
         )
 
         if (StatusBarHeadline.isEnabled && headlineViewModel != null) {
@@ -389,6 +653,13 @@ fun StatusBarRoot(
     }
 }
 
+private class StatusBarRootCleanupRefs {
+    var touchableExclusionRegionDisposableHandle: DisposableHandle? = null
+    var bb10ShadeListenerDisposableHandle: DisposableHandle? = null
+    var bb10PeekDateBarView: BB10PeekDateBarView? = null
+    var bb10PeekOverrideDispatcher: BB10PeekOverrideDarkIconDispatcher? = null
+}
+
 /** Adds the composable chips shown on the start side of the status bar. */
 private fun addStartSideComposable(
     phoneStatusBarView: PhoneStatusBarView,
@@ -396,6 +667,7 @@ private fun addStartSideComposable(
     statusBarViewModel: HomeStatusBarViewModel,
     iconViewStore: NotificationIconContainerViewBinder.IconViewStore?,
     appHandlesViewModel: AppHandlesViewModel,
+    bb10UiModeRepository: BB10UiModeRepository,
     context: Context,
 ) {
     val startSideExceptHeadsUp =
@@ -509,8 +781,9 @@ private fun addStartSideComposable(
                         )
                     }
 
+                val isBB10UiEnabled by bb10UiModeRepository.isBB10UiEnabled.collectAsState()
                 val chipsVisibilityModel = statusBarViewModel.ongoingActivityChips
-                if (chipsVisibilityModel.areChipsAllowed) {
+                if (!isBB10UiEnabled && chipsVisibilityModel.areChipsAllowed) {
                     OngoingActivityChips(
                         chips = chipsVisibilityModel.chips,
                         iconViewStore = iconViewStore,
@@ -607,6 +880,43 @@ private fun addBatteryComposable(
     phoneStatusBarView.findViewById<ViewGroup>(R.id.system_icons).apply {
         addView(batteryComposeView, getChildCount() - 1)
     }
+}
+
+/** Create and attach the far-left [BB10StatusBarBattery] inside `@+id/bb10_battery_slot`. */
+private fun addBB10BatteryComposable(
+    phoneStatusBarView: PhoneStatusBarView,
+    statusBarViewModel: HomeStatusBarViewModel,
+    bb10UiModeRepository: BB10UiModeRepository,
+    bb10PeekStatusBarController: BB10PeekStatusBarController,
+    tintOverrideFlow: MutableStateFlow<BB10StatusBarTintOverride>,
+) {
+    val batterySlot = phoneStatusBarView.requireViewById<ViewGroup>(R.id.bb10_battery_slot)
+    val bb10BatteryComposeView =
+        ComposeView(phoneStatusBarView.context).apply {
+            layoutParams =
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.START,
+                )
+            setContent {
+                val isBB10 by bb10UiModeRepository.isBB10UiEnabled.collectAsState()
+                if (isBB10) {
+                    val viewModel =
+                        rememberViewModel(traceName = "BB10Battery") {
+                            statusBarViewModel.unifiedBatteryViewModel.create()
+                        }
+                    BB10StatusBarBattery(
+                        viewModel = viewModel,
+                        peekStateFlow = bb10PeekStatusBarController.state,
+                        tintOverrideFlow = tintOverrideFlow,
+                        isDarkProvider = { statusBarViewModel.areaDark },
+                        modifier = Modifier.wrapContentSize(),
+                    )
+                }
+            }
+        }
+    batterySlot.addView(bb10BatteryComposeView)
 }
 
 /**

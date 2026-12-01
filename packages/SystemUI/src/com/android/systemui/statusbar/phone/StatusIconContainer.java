@@ -77,6 +77,8 @@ public class StatusIconContainer extends AlphaOptimizedLinearLayout {
     private ArrayList<View> mMeasureViews = new ArrayList<>();
     // Any ignored icon will never be added as a child
     private Set<String> mIgnoredSlots = new HashSet<>();
+    private final String mWifiSlot;
+    private boolean mBB10WifiFirstOrder = false;
 
     private Configuration mConfiguration;
 
@@ -87,8 +89,20 @@ public class StatusIconContainer extends AlphaOptimizedLinearLayout {
     public StatusIconContainer(Context context, AttributeSet attrs) {
         super(context, attrs);
         mConfiguration = new Configuration(context.getResources().getConfiguration());
+        mWifiSlot = context.getString(com.android.internal.R.string.status_bar_wifi);
         reloadDimens();
         setWillNotDraw(!DEBUG_OVERFLOW);
+    }
+
+    /**
+     * When enabled (BB10 UI Mode), orders the Wi-Fi slot to the left of cellular/No-SIM/airplane
+     * slots without mutating child view indices.
+     */
+    public void setBB10WifiFirstOrder(boolean enabled) {
+        if (mBB10WifiFirstOrder != enabled) {
+            mBB10WifiFirstOrder = enabled;
+            requestLayout();
+        }
     }
 
     @Override
@@ -162,11 +176,28 @@ public class StatusIconContainer extends AlphaOptimizedLinearLayout {
         final int specWidth = MeasureSpec.getSize(widthMeasureSpec);
         final int count = getChildCount();
         // Collect all of the views which want to be laid out
-        for (int i = 0; i < count; i++) {
-            StatusIconDisplayable icon = (StatusIconDisplayable) getChildAt(i);
-            if (icon.isIconVisible() && !icon.isIconBlocked()
-                    && !mIgnoredSlots.contains(icon.getSlot())) {
-                mMeasureViews.add((View) icon);
+        if (mBB10WifiFirstOrder) {
+            for (int i = 0; i < count; i++) {
+                StatusIconDisplayable icon = (StatusIconDisplayable) getChildAt(i);
+                if (mWifiSlot.equals(icon.getSlot()) && icon.isIconVisible()
+                        && !icon.isIconBlocked() && !mIgnoredSlots.contains(icon.getSlot())) {
+                    mMeasureViews.add((View) icon);
+                }
+            }
+            for (int i = 0; i < count; i++) {
+                StatusIconDisplayable icon = (StatusIconDisplayable) getChildAt(i);
+                if (!mWifiSlot.equals(icon.getSlot()) && icon.isIconVisible()
+                        && !icon.isIconBlocked() && !mIgnoredSlots.contains(icon.getSlot())) {
+                    mMeasureViews.add((View) icon);
+                }
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                StatusIconDisplayable icon = (StatusIconDisplayable) getChildAt(i);
+                if (icon.isIconVisible() && !icon.isIconBlocked()
+                        && !mIgnoredSlots.contains(icon.getSlot())) {
+                    mMeasureViews.add((View) icon);
+                }
             }
         }
 
@@ -326,28 +357,38 @@ public class StatusIconContainer extends AlphaOptimizedLinearLayout {
         if (DEBUG) Log.d(TAG, "calculateIconTranslations: start=" + translationX
                 + " width=" + width + " underflow=" + mNeedsUnderflow);
 
-        // Collect all of the states which want to be visible
-        for (int i = childCount - 1; i >= 0; i--) {
-            View child = getChildAt(i);
-            StatusIconDisplayable iconView = (StatusIconDisplayable) child;
-            StatusIconState childState = getViewStateFromChild(child);
+        // Collect all of the states which want to be visible.
+        // In BB10 mode, lay out non-Wi-Fi slots first on the far right, then Wi-Fi to their left.
+        final int passes = mBB10WifiFirstOrder ? 2 : 1;
+        for (int pass = 0; pass < passes; pass++) {
+            for (int i = childCount - 1; i >= 0; i--) {
+                View child = getChildAt(i);
+                StatusIconDisplayable iconView = (StatusIconDisplayable) child;
+                if (mBB10WifiFirstOrder) {
+                    boolean isWifi = mWifiSlot.equals(iconView.getSlot());
+                    if ((pass == 0 && isWifi) || (pass == 1 && !isWifi)) {
+                        continue;
+                    }
+                }
+                StatusIconState childState = getViewStateFromChild(child);
 
-            if (!iconView.isIconVisible() || iconView.isIconBlocked()
-                    || mIgnoredSlots.contains(iconView.getSlot())) {
-                childState.visibleState = STATE_HIDDEN;
-                if (DEBUG) Log.d(TAG, "skipping child (" + iconView.getSlot() + ") not visible");
-                continue;
+                if (!iconView.isIconVisible() || iconView.isIconBlocked()
+                        || mIgnoredSlots.contains(iconView.getSlot())) {
+                    childState.visibleState = STATE_HIDDEN;
+                    if (DEBUG) Log.d(TAG, "skipping child (" + iconView.getSlot() + ") not visible");
+                    continue;
+                }
+
+                // Move translationX to the spot within StatusIconContainer's layout to add the view
+                // without cutting off the child view.
+                translationX -= getViewTotalWidth(child);
+                childState.visibleState = STATE_ICON;
+                childState.setXTranslation(translationX);
+                mLayoutStates.add(0, childState);
+
+                // Shift translationX over by mIconSpacing for the next view.
+                translationX -= mIconSpacing;
             }
-
-            // Move translationX to the spot within StatusIconContainer's layout to add the view
-            // without cutting off the child view.
-            translationX -= getViewTotalWidth(child);
-            childState.visibleState = STATE_ICON;
-            childState.setXTranslation(translationX);
-            mLayoutStates.add(0, childState);
-
-            // Shift translationX over by mIconSpacing for the next view.
-            translationX -= mIconSpacing;
         }
 
         // Show either 1-MAX_ICONS icons, or (MAX_ICONS - 1) icons + overflow
