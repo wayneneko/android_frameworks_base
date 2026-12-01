@@ -8363,12 +8363,35 @@ public final class ViewRootImpl implements ViewParent,
      */
     final class ImeInputStage extends AsyncInputStage
             implements InputMethodManager.FinishedInputEventCallback {
+        private static final int TOUCH_KBD_ROUTE_UNDECIDED = 0;
+        private static final int TOUCH_KBD_ROUTE_IME = 1;
+        private static final int TOUCH_KBD_ROUTE_POST_IME = 2;
+
+        private int mTouchKbdGestureRoute = TOUCH_KBD_ROUTE_UNDECIDED;
+
         public ImeInputStage(InputStage next, String traceCounter) {
             super(next, traceCounter);
         }
 
         @Override
         protected int onProcess(QueuedInputEvent q) {
+            final boolean isTouchKbdMotion =
+                    QueuedInputEvent.isBuiltInTouchKeyboardMotionEvent(q.mEvent);
+            if (isTouchKbdMotion) {
+                if (mWindowAttributes.type == TYPE_INPUT_METHOD) {
+                    return FORWARD;
+                }
+                final int action = ((MotionEvent) q.mEvent).getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    mTouchKbdGestureRoute = TOUCH_KBD_ROUTE_UNDECIDED;
+                } else if (mTouchKbdGestureRoute == TOUCH_KBD_ROUTE_POST_IME) {
+                    if (action == MotionEvent.ACTION_UP
+                            || action == MotionEvent.ACTION_CANCEL) {
+                        mTouchKbdGestureRoute = TOUCH_KBD_ROUTE_UNDECIDED;
+                    }
+                    return FORWARD;
+                }
+            }
             final int result = mImeFocusController.onProcessImeInputStage(
                     q, q.mEvent, mWindowAttributes, this);
             switch (result) {
@@ -8376,9 +8399,28 @@ public final class ViewRootImpl implements ViewParent,
                     // callback will be invoked later
                     return DEFER;
                 case InputMethodManager.DISPATCH_NOT_HANDLED:
+                    if (isTouchKbdMotion) {
+                        final int action = ((MotionEvent) q.mEvent).getActionMasked();
+                        if (mTouchKbdGestureRoute == TOUCH_KBD_ROUTE_IME) {
+                            if (action == MotionEvent.ACTION_UP
+                                    || action == MotionEvent.ACTION_CANCEL) {
+                                mTouchKbdGestureRoute = TOUCH_KBD_ROUTE_UNDECIDED;
+                            }
+                            return FINISH_HANDLED;
+                        }
+                        if (action == MotionEvent.ACTION_DOWN) {
+                            mTouchKbdGestureRoute = TOUCH_KBD_ROUTE_POST_IME;
+                        }
+                    }
                     // The IME could not handle it, so skip along to the next InputStage
                     return FORWARD;
                 case InputMethodManager.DISPATCH_HANDLED:
+                    if (isTouchKbdMotion) {
+                        final int action = ((MotionEvent) q.mEvent).getActionMasked();
+                        mTouchKbdGestureRoute = (action == MotionEvent.ACTION_UP
+                                || action == MotionEvent.ACTION_CANCEL)
+                                ? TOUCH_KBD_ROUTE_UNDECIDED : TOUCH_KBD_ROUTE_IME;
+                    }
                     return FINISH_HANDLED;
                 default:
                     throw new IllegalStateException("Unexpected result=" + result);
@@ -8388,6 +8430,19 @@ public final class ViewRootImpl implements ViewParent,
         @Override
         public void onFinishedInputEvent(Object token, boolean handled) {
             QueuedInputEvent q = (QueuedInputEvent)token;
+            if (QueuedInputEvent.isBuiltInTouchKeyboardMotionEvent(q.mEvent)) {
+                final int action = ((MotionEvent) q.mEvent).getActionMasked();
+                if (handled || mTouchKbdGestureRoute == TOUCH_KBD_ROUTE_IME) {
+                    mTouchKbdGestureRoute = (action == MotionEvent.ACTION_UP
+                            || action == MotionEvent.ACTION_CANCEL)
+                            ? TOUCH_KBD_ROUTE_UNDECIDED : TOUCH_KBD_ROUTE_IME;
+                    finish(q, true);
+                    return;
+                }
+                if (action == MotionEvent.ACTION_DOWN) {
+                    mTouchKbdGestureRoute = TOUCH_KBD_ROUTE_POST_IME;
+                }
+            }
             if (handled) {
                 finish(q, true);
                 return;
@@ -11129,9 +11184,21 @@ public final class ViewRootImpl implements ViewParent,
             return false;
         }
 
+        private static boolean isBuiltInTouchKeyboardMotionEvent(InputEvent event) {
+            if (!(event instanceof MotionEvent)) {
+                return false;
+            }
+            final InputDevice device = event.getDevice();
+            return device != null && !device.isExternal() && !device.isVirtual()
+                    && "touch_kbd".equals(device.getName());
+        }
+
         public boolean shouldSkipIme() {
             if ((mFlags & FLAG_SKIP_IME) != 0) {
                 return true;
+            }
+            if (isBuiltInTouchKeyboardMotionEvent(mEvent)) {
+                return false;
             }
             return mEvent instanceof MotionEvent
                     && (mEvent.isFromSource(InputDevice.SOURCE_CLASS_POINTER));
