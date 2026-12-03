@@ -17,6 +17,15 @@ object BB10Constants {
      */
     const val SECURE_KEY_BB10_UI_ENABLED = "bb10_ui_enabled"
 
+    /**
+     * Literal {@code Settings.Secure} key controlling BB10 screen-off bottom-edge swipe-to-wake.
+     * Effective only while [SECURE_KEY_BB10_UI_ENABLED] is enabled; defaults to {@code 1}.
+     */
+    const val SECURE_KEY_BB10_SWIPE_TO_WAKE = "bb10_swipe_to_wake"
+
+    /** Dedicated Linux/evdev scan code reported by {@code touch_display} on screen-off swipe up. */
+    const val SCAN_CODE_BB10_SWIPE_WAKE = 297
+
     /** Package name of the BB10 home launcher. */
     const val BB10_LAUNCHER_PACKAGE = "org.p26.bb10launcher"
 
