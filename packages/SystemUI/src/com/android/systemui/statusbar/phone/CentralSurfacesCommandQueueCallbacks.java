@@ -45,6 +45,8 @@ import com.android.internal.logging.MetricsLogger;
 import com.android.internal.logging.nano.MetricsProto.MetricsEvent;
 import com.android.keyguard.KeyguardUpdateMonitor;
 import com.android.systemui.assist.AssistManager;
+import com.android.systemui.bb10.BB10Constants;
+import com.android.systemui.bb10.lockscreen.BB10LockscreenViewController;
 import com.android.systemui.camera.CameraIntents;
 import com.android.systemui.camera.domain.interactor.CameraNotifyWarmUpInteractor;
 import com.android.systemui.dagger.SysUISingleton;
@@ -318,6 +320,17 @@ public class CentralSurfacesCommandQueueCallbacks implements CommandQueue.Callba
     public void handleSystemKey(KeyEvent key) {
         if (CentralSurfaces.SPEW) {
             Log.d(CentralSurfaces.TAG, "handleNavigationKey: " + key);
+        }
+        if (key.getKeyCode() == KeyEvent.KEYCODE_SYSTEM_NAVIGATION_UP
+                && key.getScanCode() == BB10Constants.SCAN_CODE_BB10_SWIPE_WAKE) {
+            if (key.getAction() == KeyEvent.ACTION_DOWN) {
+                BB10LockscreenViewController bb10Ls =
+                        BB10LockscreenViewController.getInstanceOrNull();
+                if (bb10Ls != null) {
+                    bb10Ls.onScreenOffSwipeWakeRequested();
+                }
+            }
+            return;
         }
         if (!mCommandQueue.panelsEnabled() || !mKeyguardUpdateMonitor.isDeviceInteractive()
                 || mKeyguardStateController.isShowing() && !mKeyguardStateController.isOccluded()) {
