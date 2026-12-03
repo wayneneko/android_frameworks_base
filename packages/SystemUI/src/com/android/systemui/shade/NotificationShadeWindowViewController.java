@@ -535,6 +535,7 @@ public class NotificationShadeWindowViewController implements Dumpable {
                                     && bb10Ls.isLockscreenActiveNow()
                                     && !mQuickSettingsController.getExpanded()
                                     && !bb10Ls.isCurtainTrackingTouchNow()
+                                    && !bb10Ls.isSwipeWakeTouchAdoptableNow()
                                     && mQuickSettingsController.shouldQuickSettingsIntercept(
                                             ev.getX(), ev.getY(), 0, ev);
                 }
@@ -697,6 +698,7 @@ public class NotificationShadeWindowViewController implements Dumpable {
                         }
                         if (action == MotionEvent.ACTION_DOWN
                                 && !bb10Ls.isCurtainTrackingTouchNow()
+                                && !bb10Ls.isSwipeWakeTouchAdoptableNow()
                                 && mQuickSettingsController.shouldQuickSettingsIntercept(
                                         ev.getX(), ev.getY(), 0, ev)) {
                             mDownInBB10TopQsStrip = true;
