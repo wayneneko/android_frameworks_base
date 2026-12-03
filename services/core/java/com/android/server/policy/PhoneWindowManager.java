@@ -138,6 +138,7 @@ import android.app.PendingIntent;
 import android.app.ProgressDialog;
 import android.app.SearchManager;
 import android.app.UiModeManager;
+import android.app.role.RoleManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
@@ -155,7 +156,13 @@ import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.database.ContentObserver;
 import android.graphics.Rect;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.hardware.SensorPrivacyManager;
+import android.hardware.TriggerEvent;
+import android.hardware.TriggerEventListener;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
@@ -174,6 +181,7 @@ import android.media.AudioManagerInternal;
 import android.media.AudioSystem;
 import android.media.IAudioService;
 import android.media.session.MediaSessionLegacyHelper;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.DeviceIdleManager;
@@ -256,6 +264,7 @@ import com.android.server.DockObserverInternal;
 import com.android.server.ExtconStateObserver;
 import com.android.server.ExtconUEventObserver;
 import com.android.server.GestureLauncherService;
+import com.android.server.IoThread;
 import com.android.server.LocalServices;
 import com.android.server.LockGuard;
 import com.android.server.SystemServiceManager;
@@ -282,10 +291,12 @@ import org.lineageos.internal.util.ActionUtils;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.lang.reflect.Constructor;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -820,6 +831,95 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     private CameraAvailbilityListener mCameraAvailabilityListener;
     private ScreenshotHelper mScreenshotHelper;
 
+    // BB10 screen-off swipe-to-wake & Smart Sensor Power Gate (Zinwa P26 S3320T touch_display)
+    private static final String BB10_SECURE_KEY_UI_ENABLED = "bb10_ui_enabled";
+    private static final String BB10_SECURE_KEY_SWIPE_TO_WAKE = "bb10_swipe_to_wake";
+    private static final String BB10_SECURE_KEY_SWIPE_WAKE_POWER_MODE =
+            "bb10_swipe_wake_power_mode";
+    private static final int BB10_DEFAULT_SWIPE_WAKE_POWER_MODE_SEC = 300;
+    private static final String BB10_LAUNCHER_PACKAGE = "org.p26.bb10launcher";
+    private static final String BB10_TOUCH_DISPLAY_DEVICE_NAME = "touch_display";
+    private static final int BB10_SCAN_CODE_SWIPE_WAKE = 297;
+    private static final String BB10_SWIPE_WAKE_I2C_DIR =
+            "/sys/devices/platform/soc/11e00000.i2c/i2c-0/0-0067";
+    private static final String BB10_SWIPE_WAKE_ATTR_NAME = "swipe_wakeup_enable";
+    private static final String BB10_SWIPE_STANDBY_ATTR_NAME = "swipe_standby_active";
+    private static final String BB10_SWIPE_WAKE_SYSFS_PRIMARY =
+            BB10_SWIPE_WAKE_I2C_DIR + "/" + BB10_SWIPE_WAKE_ATTR_NAME;
+    private static final String BB10_SWIPE_STANDBY_SYSFS_PRIMARY =
+            BB10_SWIPE_WAKE_I2C_DIR + "/" + BB10_SWIPE_STANDBY_ATTR_NAME;
+    private static final String BB10_SWIPE_WAKE_SYSFS_INPUT_DIR =
+            BB10_SWIPE_WAKE_I2C_DIR + "/input";
+
+    private static final String BB10_STANDBY_IO_WAKELOCK_TAG =
+            "PhoneWindowManager:BB10SwipeStandbyIo";
+    private static final String BB10_SENSOR_EVAL_WAKELOCK_TAG =
+            "PhoneWindowManager:BB10SwipeSensorEval";
+    private static final String BB10_STATIONARY_ALARM_TAG = "BB10SwipeStationaryDeepSleep";
+    private static final long BB10_STANDBY_IO_WAKELOCK_TIMEOUT_MS = 1500L;
+    private static final long BB10_SENSOR_EVAL_WAKELOCK_TIMEOUT_MS = 400L;
+    private static final long BB10_POCKET_DEBOUNCE_GOING_TO_SLEEP_MS = 300L;
+    private static final long BB10_POCKET_DEBOUNCE_IDLE_MS = 500L;
+    private static final long BB10_MOTION_VERIFY_PROX_TIMEOUT_MS = 100L;
+    private static final long BB10_STATIONARY_ALARM_WINDOW_MS = 5_000L;
+    private static final float BB10_PROXIMITY_NEAR_MAX_THRESHOLD_CM = 5.0f;
+
+    private static final int BB10_STANDBY_STATE_INACTIVE = 0;
+    private static final int BB10_STANDBY_STATE_LP_ACTIVE = 1;
+    private static final int BB10_STANDBY_STATE_POCKET_DEEP_SLEEP = 2;
+    private static final int BB10_STANDBY_STATE_STATIONARY_DEEP_SLEEP = 3;
+    private static final int BB10_STANDBY_STATE_VERIFYING_PROXIMITY = 4;
+    private static final int BB10_STANDBY_STATE_ALWAYS_READY = 5;
+
+    private volatile boolean mBB10SwipeToWakeEffective = false;
+    private volatile boolean mBB10SwipeStandbyDesired = true;
+    private volatile int mBB10SwipeWakePowerModeSec = BB10_DEFAULT_SWIPE_WAKE_POWER_MODE_SEC;
+    private volatile boolean mBB10ScreenSleeping = false;
+    private volatile int mLastWrittenBB10SwipeWakeSysfs = -1;
+    private volatile int mLastWrittenBB10SwipeStandbySysfs = -1;
+    private volatile boolean mBB10SwipeWakeSysfsUnavailable = false;
+    private final Object mBB10SysfsLock = new Object();
+    private final Object mBB10SysfsScheduleLock = new Object();
+    private boolean mBB10SysfsSyncPending = false;
+    @Nullable private PowerManager.WakeLock mBB10SwipeStandbyIoWakeLock;
+    private final Runnable mSyncBB10SwipeToWakeSysfsRunnable = this::syncBB10SwipeToWakeSysfsIo;
+
+    // BB10 Smart Sensor state machine fields (confined to mHandler / PolicyHandler)
+    private int mBB10StandbyState = BB10_STANDBY_STATE_INACTIVE;
+    private int mBB10LastAppliedPowerModeSec = BB10_DEFAULT_SWIPE_WAKE_POWER_MODE_SEC;
+    @Nullable private SensorManager mBB10SensorManager;
+    private boolean mBB10SensorsResolved = false;
+    @Nullable private Sensor mBB10ProximitySensor;
+    private final BB10MotionSensorSlot mBB10TiltSlot = new BB10MotionSensorSlot("tilt");
+    private final BB10MotionSensorSlot mBB10SigMotionSlot =
+            new BB10MotionSensorSlot("significant_motion");
+    private final BB10MotionSensorSlot mBB10WakeGestureSlot =
+            new BB10MotionSensorSlot("wake_gesture");
+    private boolean mBB10ProximityRegistered = false;
+    private boolean mBB10ProximityKnown = false;
+    private boolean mBB10ProximityNear = false;
+    private boolean mBB10PocketDebounceScheduled = false;
+    private boolean mBB10MotionVerifyScheduled = false;
+    private boolean mBB10StationaryAlarmScheduled = false;
+    private final Object mBB10SensorEvalWakeLockGuard = new Object();
+    @Nullable private PowerManager.WakeLock mBB10SensorEvalWakeLock;
+
+    private final Runnable mBB10PocketDebounceRunnable = this::onBB10PocketDebounceFiredOnHandler;
+    private final Runnable mBB10MotionVerifyProxRunnable =
+            this::onBB10MotionVerifyProxTimeoutOnHandler;
+    private final AlarmManager.OnAlarmListener mBB10StationaryAlarmListener =
+            this::onBB10StationaryAlarmFiredOnHandler;
+    private final SensorEventListener mBB10ProximityListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            onBB10ProximitySensorChangedOnHandler(event);
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        }
+    };
+
     private class PolicyHandler extends Handler {
 
         private PolicyHandler(Looper looper) {
@@ -1067,11 +1167,32 @@ public class PhoneWindowManager implements WindowManagerPolicy {
             resolver.registerContentObserver(LineageSettings.System.getUriFor(
                     LineageSettings.System.VOLUME_ANSWER_CALL), false, this,
                     UserHandle.USER_ALL);
+            resolver.registerContentObserver(Settings.Secure.getUriFor(
+                    BB10_SECURE_KEY_UI_ENABLED), false, this,
+                    UserHandle.USER_ALL);
+            resolver.registerContentObserver(Settings.Secure.getUriFor(
+                    BB10_SECURE_KEY_SWIPE_TO_WAKE), false, this,
+                    UserHandle.USER_ALL);
+            resolver.registerContentObserver(Settings.Secure.getUriFor(
+                    BB10_SECURE_KEY_SWIPE_WAKE_POWER_MODE), false, this,
+                    UserHandle.USER_ALL);
             updateSettings();
         }
 
         @Override public void onChange(boolean selfChange) {
             updateSettings();
+        }
+
+        @Override public void onChange(boolean selfChange, @Nullable Uri uri) {
+            updateSettings();
+            if (uri != null) {
+                final String lastSegment = uri.getLastPathSegment();
+                if (BB10_SECURE_KEY_UI_ENABLED.equals(lastSegment)
+                        || BB10_SECURE_KEY_SWIPE_TO_WAKE.equals(lastSegment)
+                        || BB10_SECURE_KEY_SWIPE_WAKE_POWER_MODE.equals(lastSegment)) {
+                    scheduleBB10SwipeToWakeSysfsSync();
+                }
+            }
         }
     }
 
@@ -3434,10 +3555,13 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         ContentResolver resolver = mContext.getContentResolver();
         boolean updateRotation = false;
         boolean updateKidsModeSettings = false;
+        boolean wakeGestureChanged = false;
         final boolean kidsModeEnabled;
+        final int currentUserId;
         int mDeviceHardwareWakeKeys = mContext.getResources().getInteger(
                 org.lineageos.platform.internal.R.integer.config_deviceHardwareWakeKeys);
         synchronized (mLock) {
+            currentUserId = mCurrentUserId;
             mEndcallBehavior = Settings.System.getIntForUser(resolver,
                     Settings.System.END_BUTTON_BEHAVIOR,
                     Settings.System.END_BUTTON_BEHAVIOR_DEFAULT,
@@ -3512,6 +3636,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                     UserHandle.USER_CURRENT) != 0;
             if (mWakeGestureEnabledSetting != wakeGestureEnabledSetting) {
                 mWakeGestureEnabledSetting = wakeGestureEnabledSetting;
+                wakeGestureChanged = true;
                 updateWakeGestureListenerLp();
             }
 
@@ -3602,6 +3727,830 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         if (updateRotation) {
             updateRotation(true);
         }
+        updateBB10SwipeToWakeSettings(resolver, currentUserId, wakeGestureChanged);
+    }
+
+    private void updateBB10SwipeToWakeSettings(ContentResolver resolver, int userId,
+            boolean wakeGestureChanged) {
+        if (resolver == null) {
+            return;
+        }
+        final boolean bb10UiEnabled = isBB10UiEnabledForUser(resolver, userId);
+        final boolean swipeToWake = Settings.Secure.getIntForUser(
+                resolver, BB10_SECURE_KEY_SWIPE_TO_WAKE, 1, userId) != 0;
+        final int powerModeSec = Settings.Secure.getIntForUser(
+                resolver, BB10_SECURE_KEY_SWIPE_WAKE_POWER_MODE,
+                BB10_DEFAULT_SWIPE_WAKE_POWER_MODE_SEC, UserHandle.USER_CURRENT);
+
+        final boolean effective = bb10UiEnabled && swipeToWake;
+        final boolean effectiveChanged = (mBB10SwipeToWakeEffective != effective);
+        final boolean powerModeChanged = (mBB10SwipeWakePowerModeSec != powerModeSec);
+        mBB10SwipeToWakeEffective = effective;
+        mBB10SwipeWakePowerModeSec = powerModeSec;
+
+        final int desiredWakeInt = effective ? 1 : 0;
+        final int desiredStandbyInt = mBB10SwipeStandbyDesired ? 1 : 0;
+        if (effectiveChanged
+                || mLastWrittenBB10SwipeWakeSysfs != desiredWakeInt
+                || mLastWrittenBB10SwipeStandbySysfs != desiredStandbyInt) {
+            scheduleBB10SwipeToWakeSysfsSync();
+        }
+
+        if (mSystemReady && (effectiveChanged || powerModeChanged || wakeGestureChanged
+                || (mBB10ScreenSleeping && effective
+                        && mBB10StandbyState == BB10_STANDBY_STATE_INACTIVE))) {
+            postEvaluateBB10Standby("updateSettings");
+        }
+    }
+
+    private boolean isBB10UiEnabledForUser(ContentResolver resolver, int userId) {
+        final int bb10Ui = Settings.Secure.getIntForUser(
+                resolver, BB10_SECURE_KEY_UI_ENABLED, -1, userId);
+        if (bb10Ui != -1) {
+            return bb10Ui == 1;
+        }
+        // Fresh wipe before BB10UiModeRepository initializes bb10_ui_enabled:
+        // align with BB10UiModeRepository.reconcileForUser() by checking ROLE_HOME when ready.
+        if (!mSystemReady || mContext == null) {
+            return false;
+        }
+        try {
+            RoleManager roleManager = mContext.getSystemService(RoleManager.class);
+            if (roleManager != null) {
+                List<String> holders = roleManager.getRoleHoldersAsUser(
+                        RoleManager.ROLE_HOME, UserHandle.of(userId));
+                if (holders != null && !holders.isEmpty()) {
+                    return BB10_LAUNCHER_PACKAGE.equals(holders.get(0));
+                }
+            }
+        } catch (Throwable t) {
+            if (DEBUG_WAKEUP) {
+                Slog.w(TAG, "Failed to query ROLE_HOME for BB10 swipe-to-wake", t);
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    private PowerManager.WakeLock getBB10SwipeStandbyIoWakeLockLocked() {
+        if (mBB10SwipeStandbyIoWakeLock != null) {
+            return mBB10SwipeStandbyIoWakeLock;
+        }
+        PowerManager pm = mPowerManager;
+        if (pm == null && mContext != null) {
+            pm = mContext.getSystemService(PowerManager.class);
+        }
+        if (pm == null) {
+            return null;
+        }
+        PowerManager.WakeLock wl = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, BB10_STANDBY_IO_WAKELOCK_TAG);
+        wl.setReferenceCounted(false);
+        mBB10SwipeStandbyIoWakeLock = wl;
+        return wl;
+    }
+
+    private void scheduleBB10SwipeToWakeSysfsSync() {
+        if (mBB10SwipeWakeSysfsUnavailable) {
+            return;
+        }
+        synchronized (mBB10SysfsScheduleLock) {
+            mBB10SysfsSyncPending = true;
+            PowerManager.WakeLock wl = getBB10SwipeStandbyIoWakeLockLocked();
+            if (wl != null) {
+                wl.acquire(BB10_STANDBY_IO_WAKELOCK_TIMEOUT_MS);
+            }
+            Handler ioHandler = IoThread.getHandler();
+            ioHandler.removeCallbacks(mSyncBB10SwipeToWakeSysfsRunnable);
+            ioHandler.post(mSyncBB10SwipeToWakeSysfsRunnable);
+        }
+    }
+
+    private void syncBB10SwipeToWakeSysfsIo() {
+        synchronized (mBB10SysfsLock) {
+            try {
+                while (true) {
+                    synchronized (mBB10SysfsScheduleLock) {
+                        mBB10SysfsSyncPending = false;
+                    }
+                    syncBB10SwipeToWakeSysfsOnceLocked();
+                    synchronized (mBB10SysfsScheduleLock) {
+                        if (!mBB10SysfsSyncPending) {
+                            break;
+                        }
+                    }
+                }
+            } finally {
+                synchronized (mBB10SysfsScheduleLock) {
+                    if (!mBB10SysfsSyncPending && mBB10SwipeStandbyIoWakeLock != null
+                            && mBB10SwipeStandbyIoWakeLock.isHeld()) {
+                        mBB10SwipeStandbyIoWakeLock.release();
+                    }
+                }
+            }
+        }
+    }
+
+    private void syncBB10SwipeToWakeSysfsOnceLocked() {
+        final File wakeFile = resolveBB10TouchSysfsFile(
+                BB10_SWIPE_WAKE_SYSFS_PRIMARY, BB10_SWIPE_WAKE_ATTR_NAME);
+        if (wakeFile == null) {
+            if (mSystemBooted && !new File(BB10_SWIPE_WAKE_I2C_DIR).exists()) {
+                mBB10SwipeWakeSysfsUnavailable = true;
+            }
+            return;
+        }
+        final File standbyFile = resolveBB10TouchSysfsFile(
+                BB10_SWIPE_STANDBY_SYSFS_PRIMARY, BB10_SWIPE_STANDBY_ATTR_NAME);
+
+        final boolean effective = mBB10SwipeToWakeEffective;
+        final boolean standbyDesired = mBB10SwipeStandbyDesired;
+
+        // Order writes so any 1 -> 0 disable happens before a 0 -> 1 enable, preventing
+        // spurious kernel effective (swipe_wakeup_enable && swipe_standby_active) glitches.
+        if (effective && !standbyDesired) {
+            if (standbyFile != null) {
+                writeBB10StandbySysfsIfNeededLocked(standbyFile, false);
+            }
+            writeBB10WakeSysfsIfNeededLocked(wakeFile, true);
+        } else {
+            writeBB10WakeSysfsIfNeededLocked(wakeFile, effective);
+            if (standbyFile != null) {
+                writeBB10StandbySysfsIfNeededLocked(standbyFile, standbyDesired);
+            }
+        }
+    }
+
+    private void writeBB10WakeSysfsIfNeededLocked(File sysfsFile, boolean enabled) {
+        final String desired = enabled ? "1" : "0";
+        final int desiredInt = enabled ? 1 : 0;
+        final String current = readBB10SysfsTrimmed(sysfsFile);
+        if (desired.equals(current)) {
+            mLastWrittenBB10SwipeWakeSysfs = desiredInt;
+            return;
+        }
+        try (FileOutputStream out = new FileOutputStream(sysfsFile)) {
+            out.write(desired.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            mLastWrittenBB10SwipeWakeSysfs = desiredInt;
+            Slog.i(TAG, "Synced BB10 swipe_wakeup_enable=" + desired
+                    + " (" + sysfsFile.getPath() + ")");
+        } catch (IOException | SecurityException e) {
+            Slog.w(TAG, "Failed to write BB10 swipe_wakeup_enable=" + desired
+                    + " to " + sysfsFile.getPath(), e);
+        }
+    }
+
+    private void writeBB10StandbySysfsIfNeededLocked(File sysfsFile, boolean active) {
+        final String desired = active ? "1" : "0";
+        final int desiredInt = active ? 1 : 0;
+        final String current = readBB10SysfsTrimmed(sysfsFile);
+        if (desired.equals(current)) {
+            mLastWrittenBB10SwipeStandbySysfs = desiredInt;
+            return;
+        }
+        try (FileOutputStream out = new FileOutputStream(sysfsFile)) {
+            out.write(desired.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            mLastWrittenBB10SwipeStandbySysfs = desiredInt;
+            Slog.i(TAG, "Synced BB10 swipe_standby_active=" + desired
+                    + " (" + sysfsFile.getPath() + ")");
+        } catch (IOException | SecurityException e) {
+            Slog.w(TAG, "Failed to write BB10 swipe_standby_active=" + desired
+                    + " to " + sysfsFile.getPath(), e);
+        }
+    }
+
+    @Nullable
+    private static File resolveBB10TouchSysfsFile(String primaryPath, String attrName) {
+        File primary = new File(primaryPath);
+        if (primary.exists()) {
+            return primary;
+        }
+        File inputDir = new File(BB10_SWIPE_WAKE_SYSFS_INPUT_DIR);
+        File[] children = inputDir.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                if (child.isDirectory() && child.getName().startsWith("input")) {
+                    File candidate = new File(child, attrName);
+                    if (candidate.exists()) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static String readBB10SysfsTrimmed(File file) {
+        char[] buf = new char[16];
+        try (FileReader reader = new FileReader(file)) {
+            int n = reader.read(buf);
+            if (n > 0) {
+                return new String(buf, 0, n).trim();
+            }
+        } catch (IOException | SecurityException ignored) {
+        }
+        return null;
+    }
+
+    private final class BB10MotionSensorSlot {
+        final String label;
+        @Nullable Sensor sensor;
+        boolean armed;
+        int armSeq;
+
+        final TriggerEventListener triggerListener = new TriggerEventListener() {
+            @Override
+            public void onTrigger(TriggerEvent event) {
+                acquireBB10SensorEvalWakeLock(BB10_SENSOR_EVAL_WAKELOCK_TIMEOUT_MS);
+                final Handler handler = mHandler;
+                if (handler != null) {
+                    final int capturedSeq = armSeq;
+                    handler.post(() -> {
+                        if (armSeq == capturedSeq) {
+                            armed = false;
+                        }
+                        onBB10MotionTriggeredOnHandler(label);
+                    });
+                } else {
+                    releaseBB10SensorEvalWakeLock();
+                }
+            }
+        };
+
+        final SensorEventListener eventListener = new SensorEventListener() {
+            @Override
+            public void onSensorChanged(SensorEvent event) {
+                acquireBB10SensorEvalWakeLock(BB10_SENSOR_EVAL_WAKELOCK_TIMEOUT_MS);
+                onBB10MotionTriggeredOnHandler(label);
+            }
+
+            @Override
+            public void onAccuracyChanged(Sensor s, int accuracy) {
+            }
+        };
+
+        BB10MotionSensorSlot(String label) {
+            this.label = label;
+        }
+
+        boolean arm(@Nullable SensorManager sm, @Nullable Handler handler) {
+            if (sensor == null || sm == null || handler == null) {
+                return false;
+            }
+            if (armed) {
+                return true;
+            }
+            armSeq++;
+            final boolean ok;
+            if (sensor.getReportingMode() == Sensor.REPORTING_MODE_ONE_SHOT) {
+                ok = sm.requestTriggerSensor(triggerListener, sensor);
+            } else {
+                ok = sm.registerListener(
+                        eventListener, sensor, SensorManager.SENSOR_DELAY_NORMAL, handler);
+            }
+            armed = ok;
+            if (!ok) {
+                Slog.w(TAG, "BB10 standby: failed to arm motion sensor " + label
+                        + " (" + sensor.getName() + ")");
+            }
+            return ok;
+        }
+
+        void disarm(@Nullable SensorManager sm) {
+            if (!armed) {
+                return;
+            }
+            armed = false;
+            armSeq++;
+            if (sensor == null || sm == null) {
+                return;
+            }
+            if (sensor.getReportingMode() == Sensor.REPORTING_MODE_ONE_SHOT) {
+                sm.cancelTriggerSensor(triggerListener, sensor);
+            } else {
+                sm.unregisterListener(eventListener, sensor);
+            }
+        }
+    }
+
+    private void acquireBB10SensorEvalWakeLock(long timeoutMs) {
+        synchronized (mBB10SensorEvalWakeLockGuard) {
+            if (mBB10SensorEvalWakeLock == null) {
+                PowerManager pm = mPowerManager;
+                if (pm == null && mContext != null) {
+                    pm = mContext.getSystemService(PowerManager.class);
+                }
+                if (pm == null) {
+                    return;
+                }
+                PowerManager.WakeLock wl = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK, BB10_SENSOR_EVAL_WAKELOCK_TAG);
+                wl.setReferenceCounted(false);
+                mBB10SensorEvalWakeLock = wl;
+            }
+            mBB10SensorEvalWakeLock.acquire(timeoutMs);
+        }
+    }
+
+    private void releaseBB10SensorEvalWakeLock() {
+        synchronized (mBB10SensorEvalWakeLockGuard) {
+            if (mBB10SensorEvalWakeLock != null && mBB10SensorEvalWakeLock.isHeld()) {
+                mBB10SensorEvalWakeLock.release();
+            }
+        }
+    }
+
+    private void postEvaluateBB10Standby(String reason) {
+        final Handler handler = mHandler;
+        if (handler == null) {
+            return;
+        }
+        if (Looper.myLooper() == handler.getLooper()) {
+            evaluateBB10StandbyOnHandler(reason);
+        } else {
+            handler.post(() -> evaluateBB10StandbyOnHandler(reason));
+        }
+    }
+
+    private void postTeardownBB10StandbyOnWake(String reason) {
+        final Handler handler = mHandler;
+        if (handler == null) {
+            return;
+        }
+        if (Looper.myLooper() == handler.getLooper()) {
+            teardownBB10StandbyOnHandler(reason);
+        } else {
+            handler.post(() -> teardownBB10StandbyOnHandler(reason));
+        }
+    }
+
+    @Nullable
+    private SensorManager ensureBB10SensorsResolvedOnHandler() {
+        if (!mSystemReady || mContext == null) {
+            return null;
+        }
+        if (mBB10SensorManager == null) {
+            mBB10SensorManager = mContext.getSystemService(SensorManager.class);
+        }
+        if (mBB10SensorManager != null && !mBB10SensorsResolved) {
+            mBB10ProximitySensor = mBB10SensorManager.getDefaultSensor(
+                    Sensor.TYPE_PROXIMITY, true /* wakeUp */);
+            if (mBB10ProximitySensor == null) {
+                mBB10ProximitySensor = mBB10SensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY);
+            }
+            mBB10TiltSlot.sensor = mBB10SensorManager.getDefaultSensor(
+                    Sensor.TYPE_TILT_DETECTOR, true /* wakeUp */);
+            mBB10SigMotionSlot.sensor = mBB10SensorManager.getDefaultSensor(
+                    Sensor.TYPE_SIGNIFICANT_MOTION, true /* wakeUp */);
+            mBB10WakeGestureSlot.sensor = mBB10SensorManager.getDefaultSensor(
+                    Sensor.TYPE_WAKE_GESTURE, true /* wakeUp */);
+            mBB10SensorsResolved = true;
+            Slog.i(TAG, "BB10 standby sensors resolved: prox="
+                    + describeBB10Sensor(mBB10ProximitySensor)
+                    + " tilt=" + describeBB10Sensor(mBB10TiltSlot.sensor)
+                    + " sigMotion=" + describeBB10Sensor(mBB10SigMotionSlot.sensor)
+                    + " wakeGesture=" + describeBB10Sensor(mBB10WakeGestureSlot.sensor));
+        }
+        return mBB10SensorManager;
+    }
+
+    private static String describeBB10Sensor(@Nullable Sensor sensor) {
+        if (sensor == null) {
+            return "null";
+        }
+        return sensor.getName() + "(mode=" + sensor.getReportingMode()
+                + ",wake=" + sensor.isWakeUpSensor() + ")";
+    }
+
+    @Nullable
+    private AlarmManager getBB10AlarmManager() {
+        if (!mSystemReady) {
+            return null;
+        }
+        if (mAlarmManager == null && mContext != null) {
+            mAlarmManager = mContext.getSystemService(AlarmManager.class);
+        }
+        return mAlarmManager;
+    }
+
+    private boolean registerBB10ProximityOnHandler() {
+        if (mBB10ProximityRegistered) {
+            return true;
+        }
+        final SensorManager sm = ensureBB10SensorsResolvedOnHandler();
+        if (sm == null || mBB10ProximitySensor == null || mHandler == null) {
+            return false;
+        }
+        mBB10ProximityKnown = false;
+        mBB10ProximityNear = false;
+        final boolean ok = sm.registerListener(
+                mBB10ProximityListener,
+                mBB10ProximitySensor,
+                SensorManager.SENSOR_DELAY_NORMAL,
+                mHandler);
+        mBB10ProximityRegistered = ok;
+        if (!ok) {
+            Slog.w(TAG, "BB10 standby: failed to register wake-up proximity sensor");
+        }
+        return ok;
+    }
+
+    private void unregisterBB10ProximityOnHandler() {
+        cancelBB10PocketDebounceOnHandler();
+        if (!mBB10ProximityRegistered) {
+            return;
+        }
+        mBB10ProximityRegistered = false;
+        mBB10ProximityKnown = false;
+        mBB10ProximityNear = false;
+        final SensorManager sm = mBB10SensorManager;
+        if (sm != null && mBB10ProximitySensor != null) {
+            sm.unregisterListener(mBB10ProximityListener, mBB10ProximitySensor);
+        }
+    }
+
+    private int syncBB10MotionSensorsForStationaryOnHandler() {
+        final SensorManager sm = ensureBB10SensorsResolvedOnHandler();
+        if (sm == null || mHandler == null) {
+            return 0;
+        }
+        int armedCount = 0;
+        if (mBB10TiltSlot.arm(sm, mHandler)) {
+            armedCount++;
+        }
+        if (mBB10SigMotionSlot.arm(sm, mHandler)) {
+            armedCount++;
+        }
+        if (!mWakeGestureEnabledSetting) {
+            if (mBB10WakeGestureSlot.arm(sm, mHandler)) {
+                armedCount++;
+            }
+        } else {
+            mBB10WakeGestureSlot.disarm(sm);
+        }
+        return armedCount;
+    }
+
+    private void disarmAllBB10MotionSensorsOnHandler() {
+        final SensorManager sm = mBB10SensorManager;
+        mBB10TiltSlot.disarm(sm);
+        mBB10SigMotionSlot.disarm(sm);
+        mBB10WakeGestureSlot.disarm(sm);
+    }
+
+    private void scheduleBB10StationaryAlarmOnHandler(int delaySec) {
+        cancelBB10StationaryAlarmOnHandler();
+        if (delaySec <= 0 || mHandler == null) {
+            return;
+        }
+        final AlarmManager am = getBB10AlarmManager();
+        if (am == null) {
+            return;
+        }
+        final long triggerAtElapsed = SystemClock.elapsedRealtime() + (delaySec * 1000L);
+        am.setWindow(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                triggerAtElapsed,
+                BB10_STATIONARY_ALARM_WINDOW_MS,
+                BB10_STATIONARY_ALARM_TAG,
+                mBB10StationaryAlarmListener,
+                mHandler);
+        mBB10StationaryAlarmScheduled = true;
+    }
+
+    private void cancelBB10StationaryAlarmOnHandler() {
+        if (!mBB10StationaryAlarmScheduled) {
+            return;
+        }
+        mBB10StationaryAlarmScheduled = false;
+        final AlarmManager am = getBB10AlarmManager();
+        if (am != null) {
+            am.cancel(mBB10StationaryAlarmListener);
+        }
+    }
+
+    private void cancelBB10PocketDebounceOnHandler() {
+        if (mBB10PocketDebounceScheduled && mHandler != null) {
+            mHandler.removeCallbacks(mBB10PocketDebounceRunnable);
+        }
+        mBB10PocketDebounceScheduled = false;
+    }
+
+    private void cancelBB10MotionVerifyOnHandler() {
+        if (mBB10MotionVerifyScheduled && mHandler != null) {
+            mHandler.removeCallbacks(mBB10MotionVerifyProxRunnable);
+        }
+        mBB10MotionVerifyScheduled = false;
+    }
+
+    private void setBB10SwipeStandbyDesiredOnHandler(boolean desired, String reason) {
+        final boolean changed = (mBB10SwipeStandbyDesired != desired);
+        mBB10SwipeStandbyDesired = desired;
+        final int desiredInt = desired ? 1 : 0;
+        if (changed || mLastWrittenBB10SwipeStandbySysfs != desiredInt) {
+            scheduleBB10SwipeToWakeSysfsSync();
+        }
+    }
+
+    private void setBB10StandbyStateOnHandler(int newState, String detail) {
+        if (mBB10StandbyState == newState) {
+            return;
+        }
+        final int prevState = mBB10StandbyState;
+        mBB10StandbyState = newState;
+        Slog.i(TAG, "BB10 standby state -> " + bb10StandbyStateToString(newState)
+                + " (from=" + bb10StandbyStateToString(prevState)
+                + ", standbyDesired=" + mBB10SwipeStandbyDesired
+                + ", reason=" + detail + ")");
+    }
+
+    private static String bb10StandbyStateToString(int state) {
+        switch (state) {
+            case BB10_STANDBY_STATE_INACTIVE:
+                return "INACTIVE";
+            case BB10_STANDBY_STATE_LP_ACTIVE:
+                return "LP_ACTIVE";
+            case BB10_STANDBY_STATE_POCKET_DEEP_SLEEP:
+                return "POCKET_DEEP_SLEEP";
+            case BB10_STANDBY_STATE_STATIONARY_DEEP_SLEEP:
+                return "STATIONARY_DEEP_SLEEP";
+            case BB10_STANDBY_STATE_VERIFYING_PROXIMITY:
+                return "VERIFYING_PROXIMITY";
+            case BB10_STANDBY_STATE_ALWAYS_READY:
+                return "ALWAYS_READY";
+            default:
+                return "UNKNOWN(" + state + ")";
+        }
+    }
+
+    private void teardownBB10StandbyOnHandler(String reason) {
+        if (mBB10ScreenSleeping && "startedWakingUp".equals(reason)) {
+            evaluateBB10StandbyOnHandler("re-sleeping");
+            return;
+        }
+        cancelBB10PocketDebounceOnHandler();
+        cancelBB10MotionVerifyOnHandler();
+        cancelBB10StationaryAlarmOnHandler();
+        unregisterBB10ProximityOnHandler();
+        disarmAllBB10MotionSensorsOnHandler();
+        setBB10SwipeStandbyDesiredOnHandler(true, reason);
+        releaseBB10SensorEvalWakeLock();
+        setBB10StandbyStateOnHandler(BB10_STANDBY_STATE_INACTIVE, reason);
+    }
+
+    private void evaluateBB10StandbyOnHandler(String reason) {
+        if (!mSystemReady || mHandler == null) {
+            return;
+        }
+        if (!mBB10ScreenSleeping) {
+            teardownBB10StandbyOnHandler("awake:" + reason);
+            return;
+        }
+        if (!mBB10SwipeToWakeEffective) {
+            teardownBB10StandbyOnHandler("swipeToWakeDisabled:" + reason);
+            return;
+        }
+
+        final int modeSec = mBB10SwipeWakePowerModeSec;
+        if (modeSec < 0) {
+            mBB10LastAppliedPowerModeSec = modeSec;
+            cancelBB10PocketDebounceOnHandler();
+            cancelBB10MotionVerifyOnHandler();
+            cancelBB10StationaryAlarmOnHandler();
+            unregisterBB10ProximityOnHandler();
+            disarmAllBB10MotionSensorsOnHandler();
+            setBB10SwipeStandbyDesiredOnHandler(true, "alwaysReady:" + reason);
+            releaseBB10SensorEvalWakeLock();
+            setBB10StandbyStateOnHandler(
+                    BB10_STANDBY_STATE_ALWAYS_READY, reason + ",modeSec=" + modeSec);
+            return;
+        }
+
+        final boolean modeChanged = (mBB10LastAppliedPowerModeSec != modeSec);
+        mBB10LastAppliedPowerModeSec = modeSec;
+
+        switch (mBB10StandbyState) {
+            case BB10_STANDBY_STATE_INACTIVE:
+            case BB10_STANDBY_STATE_ALWAYS_READY:
+                enterBB10LpActiveOnHandler(reason);
+                break;
+
+            case BB10_STANDBY_STATE_LP_ACTIVE:
+                disarmAllBB10MotionSensorsOnHandler();
+                registerBB10ProximityOnHandler();
+                setBB10SwipeStandbyDesiredOnHandler(true, reason);
+                if (modeChanged) {
+                    if (modeSec > 0) {
+                        scheduleBB10StationaryAlarmOnHandler(modeSec);
+                        Slog.i(TAG, "BB10 standby stationary timeout updated -> "
+                                + modeSec + "s");
+                    } else {
+                        cancelBB10StationaryAlarmOnHandler();
+                        Slog.i(TAG, "BB10 standby stationary timeout disabled (pocket-only)");
+                    }
+                } else if (modeSec > 0 && !mBB10StationaryAlarmScheduled) {
+                    scheduleBB10StationaryAlarmOnHandler(modeSec);
+                }
+                break;
+
+            case BB10_STANDBY_STATE_POCKET_DEEP_SLEEP:
+                cancelBB10StationaryAlarmOnHandler();
+                disarmAllBB10MotionSensorsOnHandler();
+                registerBB10ProximityOnHandler();
+                setBB10SwipeStandbyDesiredOnHandler(false, reason);
+                break;
+
+            case BB10_STANDBY_STATE_STATIONARY_DEEP_SLEEP:
+            case BB10_STANDBY_STATE_VERIFYING_PROXIMITY:
+                if (modeSec == 0) {
+                    enterBB10LpActiveOnHandler("pocketOnlyMode:" + reason);
+                    releaseBB10SensorEvalWakeLock();
+                } else if (mBB10StandbyState == BB10_STANDBY_STATE_STATIONARY_DEEP_SLEEP) {
+                    syncBB10MotionSensorsForStationaryOnHandler();
+                }
+                break;
+        }
+    }
+
+    private void enterBB10LpActiveOnHandler(String reason) {
+        cancelBB10MotionVerifyOnHandler();
+        cancelBB10PocketDebounceOnHandler();
+        disarmAllBB10MotionSensorsOnHandler();
+        registerBB10ProximityOnHandler();
+        setBB10SwipeStandbyDesiredOnHandler(true, reason);
+        final int modeSec = mBB10SwipeWakePowerModeSec;
+        if (modeSec > 0) {
+            scheduleBB10StationaryAlarmOnHandler(modeSec);
+        } else {
+            cancelBB10StationaryAlarmOnHandler();
+        }
+        setBB10StandbyStateOnHandler(
+                BB10_STANDBY_STATE_LP_ACTIVE, reason + ",modeSec=" + modeSec);
+        if (mBB10ProximityRegistered && mBB10ProximityKnown && mBB10ProximityNear) {
+            scheduleBB10PocketDebounceOnHandler();
+        }
+    }
+
+    private void enterBB10PocketDeepSleepOnHandler(String reason) {
+        cancelBB10PocketDebounceOnHandler();
+        cancelBB10MotionVerifyOnHandler();
+        cancelBB10StationaryAlarmOnHandler();
+        disarmAllBB10MotionSensorsOnHandler();
+        registerBB10ProximityOnHandler();
+        setBB10SwipeStandbyDesiredOnHandler(false, reason);
+        setBB10StandbyStateOnHandler(BB10_STANDBY_STATE_POCKET_DEEP_SLEEP, reason);
+    }
+
+    private void enterBB10StationaryDeepSleepOnHandler(String reason) {
+        cancelBB10PocketDebounceOnHandler();
+        cancelBB10MotionVerifyOnHandler();
+        cancelBB10StationaryAlarmOnHandler();
+        final int armedMotionCount = syncBB10MotionSensorsForStationaryOnHandler();
+        if (armedMotionCount <= 0) {
+            Slog.w(TAG, "BB10 standby: no wake-up motion sensors available; staying in LP_ACTIVE");
+            return;
+        }
+        unregisterBB10ProximityOnHandler();
+        setBB10SwipeStandbyDesiredOnHandler(false, reason);
+        setBB10StandbyStateOnHandler(
+                BB10_STANDBY_STATE_STATIONARY_DEEP_SLEEP,
+                reason + ",motionSensors=" + armedMotionCount);
+    }
+
+    private void scheduleBB10PocketDebounceOnHandler() {
+        if (mBB10PocketDebounceScheduled || mHandler == null) {
+            return;
+        }
+        final long delayMs = mIsGoingToSleep
+                ? BB10_POCKET_DEBOUNCE_GOING_TO_SLEEP_MS
+                : BB10_POCKET_DEBOUNCE_IDLE_MS;
+        mBB10PocketDebounceScheduled = true;
+        mHandler.postDelayed(mBB10PocketDebounceRunnable, delayMs);
+    }
+
+    private void onBB10ProximitySensorChangedOnHandler(SensorEvent event) {
+        if (!mSystemReady || !mBB10ScreenSleeping || !mBB10SwipeToWakeEffective
+                || mBB10SwipeWakePowerModeSec < 0) {
+            return;
+        }
+        final float maxRange = (event != null && event.sensor != null)
+                ? event.sensor.getMaximumRange()
+                : BB10_PROXIMITY_NEAR_MAX_THRESHOLD_CM;
+        final float threshold = Math.min(maxRange, BB10_PROXIMITY_NEAR_MAX_THRESHOLD_CM);
+        final float distance = (event != null && event.values != null && event.values.length > 0)
+                ? event.values[0]
+                : threshold;
+        final boolean near = distance >= 0f && distance < threshold;
+        mBB10ProximityKnown = true;
+        mBB10ProximityNear = near;
+
+        switch (mBB10StandbyState) {
+            case BB10_STANDBY_STATE_LP_ACTIVE:
+                if (near) {
+                    scheduleBB10PocketDebounceOnHandler();
+                } else {
+                    cancelBB10PocketDebounceOnHandler();
+                }
+                break;
+
+            case BB10_STANDBY_STATE_POCKET_DEEP_SLEEP:
+                if (!near) {
+                    enterBB10LpActiveOnHandler("proximity-FAR");
+                }
+                break;
+
+            case BB10_STANDBY_STATE_VERIFYING_PROXIMITY:
+                cancelBB10MotionVerifyOnHandler();
+                if (near) {
+                    enterBB10PocketDeepSleepOnHandler("motionVerify-proximity-NEAR");
+                } else {
+                    enterBB10LpActiveOnHandler("motionVerify-proximity-FAR");
+                }
+                releaseBB10SensorEvalWakeLock();
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    private void onBB10PocketDebounceFiredOnHandler() {
+        mBB10PocketDebounceScheduled = false;
+        if (!mSystemReady || !mBB10ScreenSleeping || !mBB10SwipeToWakeEffective
+                || mBB10SwipeWakePowerModeSec < 0) {
+            return;
+        }
+        if (mBB10StandbyState == BB10_STANDBY_STATE_LP_ACTIVE
+                && mBB10ProximityKnown && mBB10ProximityNear) {
+            enterBB10PocketDeepSleepOnHandler("proximity-NEAR-debounced");
+        }
+    }
+
+    private void onBB10StationaryAlarmFiredOnHandler() {
+        mBB10StationaryAlarmScheduled = false;
+        if (!mSystemReady || !mBB10ScreenSleeping || !mBB10SwipeToWakeEffective
+                || mBB10SwipeWakePowerModeSec <= 0) {
+            return;
+        }
+        if (mBB10StandbyState != BB10_STANDBY_STATE_LP_ACTIVE) {
+            return;
+        }
+        if (mBB10ProximityKnown && mBB10ProximityNear) {
+            enterBB10PocketDeepSleepOnHandler("stationaryAlarm-while-NEAR");
+            return;
+        }
+        enterBB10StationaryDeepSleepOnHandler(
+                "stationaryTimeout-" + mBB10SwipeWakePowerModeSec + "s");
+    }
+
+    private void onBB10MotionTriggeredOnHandler(String triggerSource) {
+        if (!mSystemReady || !mBB10ScreenSleeping || !mBB10SwipeToWakeEffective
+                || mBB10SwipeWakePowerModeSec <= 0
+                || mBB10StandbyState != BB10_STANDBY_STATE_STATIONARY_DEEP_SLEEP) {
+            if (mBB10StandbyState != BB10_STANDBY_STATE_STATIONARY_DEEP_SLEEP) {
+                disarmAllBB10MotionSensorsOnHandler();
+            }
+            if (mBB10StandbyState != BB10_STANDBY_STATE_VERIFYING_PROXIMITY) {
+                releaseBB10SensorEvalWakeLock();
+            }
+            return;
+        }
+
+        acquireBB10SensorEvalWakeLock(BB10_SENSOR_EVAL_WAKELOCK_TIMEOUT_MS);
+        disarmAllBB10MotionSensorsOnHandler();
+        final boolean proxArmed = registerBB10ProximityOnHandler();
+        if (!proxArmed || mHandler == null) {
+            enterBB10LpActiveOnHandler("motion-" + triggerSource + "-noProx");
+            releaseBB10SensorEvalWakeLock();
+            return;
+        }
+
+        setBB10StandbyStateOnHandler(
+                BB10_STANDBY_STATE_VERIFYING_PROXIMITY, "motion:" + triggerSource);
+        cancelBB10MotionVerifyOnHandler();
+        mBB10MotionVerifyScheduled = true;
+        mHandler.postDelayed(mBB10MotionVerifyProxRunnable, BB10_MOTION_VERIFY_PROX_TIMEOUT_MS);
+    }
+
+    private void onBB10MotionVerifyProxTimeoutOnHandler() {
+        mBB10MotionVerifyScheduled = false;
+        if (mBB10StandbyState != BB10_STANDBY_STATE_VERIFYING_PROXIMITY) {
+            releaseBB10SensorEvalWakeLock();
+            return;
+        }
+        if (!mSystemReady || !mBB10ScreenSleeping || !mBB10SwipeToWakeEffective) {
+            teardownBB10StandbyOnHandler("motionVerifyAborted");
+            return;
+        }
+        if (mBB10ProximityKnown && mBB10ProximityNear) {
+            enterBB10PocketDeepSleepOnHandler("motionVerify-timeout-NEAR");
+        } else {
+            enterBB10LpActiveOnHandler("motionVerify-timeout-FAR");
+        }
+        releaseBB10SensorEvalWakeLock();
     }
 
     private void updateKidsModeSettings(boolean kidsModeEnabled) {
@@ -5039,6 +5988,41 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     public int interceptKeyBeforeQueueing(KeyEvent event, int policyFlags) {
         final int keyCode = event.getKeyCode();
         final boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        if (event.getScanCode() == BB10_SCAN_CODE_SWIPE_WAKE
+                && (event.getDevice() != null
+                        ? BB10_TOUCH_DISPLAY_DEVICE_NAME.equals(event.getDevice().getName())
+                        : keyCode == KeyEvent.KEYCODE_SYSTEM_NAVIGATION_UP)) {
+            final boolean interactive = (policyFlags & FLAG_INTERACTIVE) != 0;
+            if (down) {
+                Slog.i(TAG, "BB10 swipe wake key down: keyCode=" + keyCode
+                        + " interactive=" + interactive
+                        + " booted=" + mSystemBooted
+                        + " canceled=" + event.isCanceled()
+                        + " effective=" + mBB10SwipeToWakeEffective);
+            }
+            if (mSystemBooted && down && !interactive && !event.isCanceled()
+                    && mBB10SwipeToWakeEffective) {
+                KeyEvent statusBarEvent = new KeyEvent(
+                        event.getDownTime(),
+                        event.getEventTime(),
+                        KeyEvent.ACTION_DOWN,
+                        KeyEvent.KEYCODE_SYSTEM_NAVIGATION_UP,
+                        0,
+                        0,
+                        event.getDeviceId(),
+                        BB10_SCAN_CODE_SWIPE_WAKE,
+                        event.getFlags(),
+                        event.getSource());
+                statusBarEvent.setDisplayId(event.getDisplayId());
+                sendSystemKeyToStatusBarAsync(statusBarEvent);
+                mPowerManager.wakeUpWithProximityCheck(
+                        event.getEventTime(),
+                        PowerManager.WAKE_REASON_GESTURE,
+                        "android.policy:BB10_SWIPE_WAKE",
+                        Display.DEFAULT_DISPLAY);
+            }
+            return 0;
+        }
         boolean isWakeKey = (policyFlags & WindowManagerPolicy.FLAG_WAKE) != 0
                 || event.isWakeKey();
         boolean isKeyGestureTriggered = (policyFlags & FLAG_KEY_GESTURE_TRIGGERED) != 0;
@@ -6185,9 +7169,11 @@ public class PhoneWindowManager implements WindowManagerPolicy {
 
         mRequestedOrSleepingDefaultDisplay = true;
         mIsGoingToSleep = true;
+        mBB10ScreenSleeping = true;
         setPendingSleepingGroup(displayGroupId);
 
         mKeyguardDelegate.onStartedGoingToSleep(pmSleepReason);
+        postEvaluateBB10Standby("startedGoingToSleep");
     }
 
     // Called on the PowerManager's Notifier thread.
@@ -6209,6 +7195,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
 
         mRequestedOrSleepingDefaultDisplay = false;
         mIsGoingToSleep = false;
+        mBB10ScreenSleeping = true;
         setPendingSleepingGroup(Display.INVALID_DISPLAY_GROUP);
 
         mDefaultDisplayPolicy.setAwake(false);
@@ -6228,6 +7215,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         }
         mPowerButtonLaunchGestureTriggeredDuringGoingToSleep = false;
         mPowerButtonLaunchGestureTriggered = false;
+        postEvaluateBB10Standby("finishedGoingToSleep");
     }
 
     // Called on the PowerManager's Notifier thread.
@@ -6250,6 +7238,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         EventLogTags.writeScreenToggled(1);
 
         mIsGoingToSleep = false;
+        mBB10ScreenSleeping = false;
         setPendingWakingUpGroup(displayGroupId);
         mDefaultDisplayPolicy.setAwake(true);
 
@@ -6269,6 +7258,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         mKeyguardDelegate.onStartedWakingUp(pmWakeReason, mPowerButtonLaunchGestureTriggered);
 
         mPowerButtonLaunchGestureTriggered = false;
+        postTeardownBB10StandbyOnWake("startedWakingUp");
     }
 
     // Called on the PowerManager's Notifier thread.
@@ -6758,6 +7748,8 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 mKeyguardDelegate.onBootCompleted();
             }
         }
+        postUpdateSettings();
+        scheduleBB10SwipeToWakeSysfsSync();
         mLineageButtons = new LineageButtons(mContext);
         mSideFpsEventHandler.onFingerprintSensorReady();
         startedWakingUp(
@@ -7243,6 +8235,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
             statusBar.setCurrentUser(newUserId);
         }
         mModifierShortcutManager.setCurrentUser(UserHandle.of(newUserId));
+        postUpdateSettings();
     }
 
     @Override
@@ -7280,6 +8273,24 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 pw.println(WindowManagerFuncs.cameraLensStateToString(mCameraLensCoverState));
         pw.print(prefix); pw.print("mWakeGestureEnabledSetting=");
                 pw.println(mWakeGestureEnabledSetting);
+        pw.print(prefix); pw.print("mBB10SwipeToWakeEffective=");
+                pw.print(mBB10SwipeToWakeEffective);
+                pw.print(" mLastWrittenBB10SwipeWakeSysfs=");
+                pw.print(mLastWrittenBB10SwipeWakeSysfs);
+                pw.print(" mBB10SwipeStandbyDesired=");
+                pw.print(mBB10SwipeStandbyDesired);
+                pw.print(" mLastWrittenBB10SwipeStandbySysfs=");
+                pw.println(mLastWrittenBB10SwipeStandbySysfs);
+        pw.print(prefix); pw.print("mBB10SwipeWakePowerModeSec=");
+                pw.print(mBB10SwipeWakePowerModeSec);
+                pw.print(" mBB10StandbyState=");
+                pw.print(bb10StandbyStateToString(mBB10StandbyState));
+                pw.print(" proxReg="); pw.print(mBB10ProximityRegistered);
+                pw.print(" proxNear="); pw.print(mBB10ProximityNear);
+                pw.print(" statAlarm="); pw.print(mBB10StationaryAlarmScheduled);
+                pw.print(" tiltArmed="); pw.print(mBB10TiltSlot.armed);
+                pw.print(" sigMotArmed="); pw.print(mBB10SigMotionSlot.armed);
+                pw.print(" wakeGestArmed="); pw.println(mBB10WakeGestureSlot.armed);
 
         pw.print(prefix);
                 pw.print("mUiMode=");
