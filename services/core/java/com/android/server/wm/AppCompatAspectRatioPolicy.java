@@ -351,9 +351,14 @@ class AppCompatAspectRatioPolicy {
                 default:
                     // This app doesn't have a preferred orientation, so we keep the length of the
                     // longer side, and use it to figure-out the length of the shorter side.
-                    if (containingAppWidth < containingAppHeight) {
-                        // Width is the shorter side, so we use the height to figure-out what the
-                        // max. width should be given the aspect ratio.
+                    if (containingAppWidth < containingAppHeight
+                            || (containingBounds.width() == containingBounds.height()
+                                    && mActivityRecord.getParent() != null
+                                    && mActivityRecord.getParent().getConfiguration().orientation
+                                            != ORIENTATION_LANDSCAPE)) {
+                        // Width is the shorter side (or 1:1 square display in portrait where
+                        // top status bar insets made containingAppWidth > containingAppHeight),
+                        // so we use height to figure-out what the max. width should be.
                         adjustWidth = true;
                     } else {
                         // Height is the shorter side, so we use the width to figure-out what the

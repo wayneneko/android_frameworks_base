@@ -815,6 +815,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
      * compatibility mode instead of filling the screen.
      */
     CompatModePackages mCompatModePackages;
+    P26ScreenCompatPolicy mP26ScreenCompatPolicy;
 
     private SettingObserver mSettingsObserver;
 
@@ -928,6 +929,9 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
 
     public void installSystemProviders() {
         mSettingsObserver = new SettingObserver();
+        if (mP26ScreenCompatPolicy != null) {
+            mP26ScreenCompatPolicy.onSystemProvidersInstalled();
+        }
 
         // LineageActivityManager depends on settings so we can initialize only
         // after providers are available.
@@ -1037,6 +1041,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
         final File systemDir = SystemServiceManager.ensureSystemDir();
         mAppWarnings = createAppWarnings(mUiContext, mH, mUiHandler, systemDir);
         mCompatModePackages = new CompatModePackages(this, systemDir, mH);
+        mP26ScreenCompatPolicy = new P26ScreenCompatPolicy(this, mH);
         mPendingIntentController = intentController;
         mActivityStateUpdater = processStateController.createActivityStateAsyncUpdater(looper);
         mTaskSupervisor = createTaskSupervisor();
@@ -7809,6 +7814,9 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
                     mRootWindowContainer.dumpDisplayConfigs(pw, "  ");
                 }
                 if (dumpAll) {
+                    if (mP26ScreenCompatPolicy != null && dumpPackage == null) {
+                        mP26ScreenCompatPolicy.dump(pw, "  ");
+                    }
                     if (mCompatModePackages.getPackages().size() > 0) {
                         boolean printed = false;
                         for (Map.Entry<String, Integer> entry
@@ -7997,6 +8005,9 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
 
         @Override
         public boolean switchUser(int userId, UserState userState) {
+            if (mP26ScreenCompatPolicy != null) {
+                mP26ScreenCompatPolicy.onUserSwitched(userId);
+            }
             synchronized (mGlobalLock) {
                 mRecentTasks.invalidateIsHomeRecents();
                 return mRootWindowContainer.switchUser(userId, userState);

@@ -7760,6 +7760,11 @@ final class ActivityRecord extends WindowToken {
         mAppCompatController.getSafeRegionPolicy().resolveSafeRegionBoundsConfigurationIfNeeded(
                 resolvedConfig, newParentConfiguration);
 
+        if (mAtmService.mP26ScreenCompatPolicy != null) {
+            mAtmService.mP26ScreenCompatPolicy.prepareActivityBoundsIfNeeded(
+                    this, newParentConfiguration, resolvedConfig);
+        }
+
         if (isFixedOrientationLetterboxAllowed
                 || scmPolicy.hasAppCompatDisplayInsetsWithoutInheritance()
                 // In fullscreen, can be letterboxed for aspect ratio.
@@ -7787,6 +7792,11 @@ final class ActivityRecord extends WindowToken {
             // rotations and only re-calculate if parent bounds have non-orientation size change.
             resolvedConfig.smallestScreenWidthDp =
                     Math.min(resolvedConfig.screenWidthDp, resolvedConfig.screenHeightDp);
+        }
+
+        if (mAtmService.mP26ScreenCompatPolicy != null) {
+            mAtmService.mP26ScreenCompatPolicy.finalizeActivityConfigIfNeeded(
+                    this, newParentConfiguration, resolvedConfig);
         }
 
         // Assign configuration sequence number into hierarchy because there is a different way than
