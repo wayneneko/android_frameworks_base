@@ -1942,6 +1942,10 @@ public class WindowProcessController extends ConfigurationContainer<Configuratio
                 false /* hasFixedRotationTransform */,
                 false /* hasCompatDisplayInsets */,
                 null /* task */);
+        if (mIsActivityConfigOverrideAllowed && mAtm.mSquareScreenCompatPolicy != null) {
+            mAtm.mSquareScreenCompatPolicy.applyToProcessIfNeeded(
+                    this, newParentConfig, resolvedConfig);
+        }
     }
 
     void dispatchConfiguration(@NonNull Configuration config) {

@@ -6758,6 +6758,32 @@
     <!-- Whether per-app fullscreen override option is allowed in user aspect ratio settings -->
     <bool name="config_appCompatUserAppAspectRatioFullscreenIsEnabled">false</bool>
 
+    <!-- Whether universal square / near-square screen per-app compatibility policy is enabled.
+         Automatically activates only on primary displays whose aspect ratio is at or below
+         config_squareScreenCompatMaxAspectRatio. -->
+    <bool name="config_squareScreenCompatEnabled">true</bool>
+
+    <!-- Maximum longSide/shortSide physical aspect ratio treated as a square or near-square
+         display (1.45 covers 1:1, 6:5, 5:4, 4:3, and 7:5 panels while skipping 16:9+ phones). -->
+    <item name="config_squareScreenCompatMaxAspectRatio" format="float" type="dimen">1.45</item>
+
+    <!-- Target smallestScreenWidthDp for foldable-square mode (must be >= 600 to unlock
+         WindowWidthSizeClass.Medium / sw600dp layouts without black bars). -->
+    <integer name="config_squareScreenCompatFoldTargetSwDp">606</integer>
+
+    <!-- Target logical portrait height in dp for 2:3 wide-portrait mode (yields 480x720dp). -->
+    <integer name="config_squareScreenCompatTall23HeightDp">720</integer>
+
+    <!-- Target logical portrait height in dp for 9:16 tall-phone mode (yields 432x768dp). -->
+    <integer name="config_squareScreenCompatTall169HeightDp">768</integer>
+
+    <!-- Default compatibility mode applied to embedded mini-program containers (e.g. WeChat
+         AppBrand) when unset by the user: "default", "tall_2_3", or "tall_16_9". -->
+    <string name="config_squareScreenCompatDefaultMiniProgramMode" translatable="false">tall_2_3</string>
+
+    <!-- Optional device-specific packages exempt from square screen compatibility overrides. -->
+    <string-array name="config_squareScreenCompatExemptPackages" translatable="false" />
+
     <!-- Whether sending compat fake focus for split screen resumed activities is enabled.
          Needed because some game engines wait to get focus before drawing the content of
          the app which isn't guaranteed by default in multi-window modes. -->
