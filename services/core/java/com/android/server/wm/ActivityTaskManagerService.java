@@ -815,6 +815,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
      * compatibility mode instead of filling the screen.
      */
     CompatModePackages mCompatModePackages;
+    SquareScreenCompatPolicy mSquareScreenCompatPolicy;
 
     private SettingObserver mSettingsObserver;
 
@@ -928,6 +929,9 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
 
     public void installSystemProviders() {
         mSettingsObserver = new SettingObserver();
+        if (mSquareScreenCompatPolicy != null) {
+            mSquareScreenCompatPolicy.onSystemProvidersInstalled();
+        }
 
         // LineageActivityManager depends on settings so we can initialize only
         // after providers are available.
@@ -1037,6 +1041,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
         final File systemDir = SystemServiceManager.ensureSystemDir();
         mAppWarnings = createAppWarnings(mUiContext, mH, mUiHandler, systemDir);
         mCompatModePackages = new CompatModePackages(this, systemDir, mH);
+        mSquareScreenCompatPolicy = new SquareScreenCompatPolicy(this, mH);
         mPendingIntentController = intentController;
         mActivityStateUpdater = processStateController.createActivityStateAsyncUpdater(looper);
         mTaskSupervisor = createTaskSupervisor();
@@ -7809,6 +7814,9 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
                     mRootWindowContainer.dumpDisplayConfigs(pw, "  ");
                 }
                 if (dumpAll) {
+                    if (mSquareScreenCompatPolicy != null && dumpPackage == null) {
+                        mSquareScreenCompatPolicy.dump(pw, "  ");
+                    }
                     if (mCompatModePackages.getPackages().size() > 0) {
                         boolean printed = false;
                         for (Map.Entry<String, Integer> entry
@@ -7997,6 +8005,9 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
 
         @Override
         public boolean switchUser(int userId, UserState userState) {
+            if (mSquareScreenCompatPolicy != null) {
+                mSquareScreenCompatPolicy.onUserSwitched(userId);
+            }
             synchronized (mGlobalLock) {
                 mRecentTasks.invalidateIsHomeRecents();
                 return mRootWindowContainer.switchUser(userId, userState);

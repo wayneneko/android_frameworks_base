@@ -5131,6 +5131,15 @@
   <java-symbol type="bool" name="config_appCompatUserAppAspectRatioSettingsIsEnabled" />
   <java-symbol type="bool" name="config_appCompatUserAppAspectRatioFullscreenIsEnabled" />
 
+  <!-- Universal square / near-square screen per-app compatibility policy -->
+  <java-symbol type="bool" name="config_squareScreenCompatEnabled" />
+  <java-symbol type="dimen" name="config_squareScreenCompatMaxAspectRatio" />
+  <java-symbol type="integer" name="config_squareScreenCompatFoldTargetSwDp" />
+  <java-symbol type="integer" name="config_squareScreenCompatTall23HeightDp" />
+  <java-symbol type="integer" name="config_squareScreenCompatTall169HeightDp" />
+  <java-symbol type="string" name="config_squareScreenCompatDefaultMiniProgramMode" />
+  <java-symbol type="array" name="config_squareScreenCompatExemptPackages" />
+
   <java-symbol type="bool" name="config_isCompatFakeFocusEnabled" />
   <java-symbol type="bool" name="config_isWindowManagerCameraCompatTreatmentEnabled" />
   <java-symbol type="bool" name="config_isWindowManagerCameraCompatSplitScreenAspectRatioEnabled" />
