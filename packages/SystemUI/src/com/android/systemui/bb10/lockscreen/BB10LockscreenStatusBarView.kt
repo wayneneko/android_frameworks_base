@@ -701,7 +701,8 @@ private fun BB10LockscreenMobileIconItem(
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5f.uDp(u, density)),
+        horizontalArrangement =
+            Arrangement.spacedBy(BB10RatTextMapper.BB10_RAT_TO_BARS_GAP_U.uDp(u, density)),
     ) {
         if (!ratText.isNullOrEmpty()) {
             Text(
@@ -710,7 +711,7 @@ private fun BB10LockscreenMobileIconItem(
                 maxLines = 1,
                 style =
                     TextStyle(
-                        fontSize = 28f.uSp(u, density),
+                        fontSize = BB10RatTextMapper.BB10_RAT_TEXT_SIZE_U.uSp(u, density),
                         fontWeight = FontWeight.Medium,
                         fontFamily = FontFamily.SansSerif,
                         shadow =
