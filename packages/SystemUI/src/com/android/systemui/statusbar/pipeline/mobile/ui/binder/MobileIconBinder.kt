@@ -53,11 +53,11 @@ import com.android.systemui.statusbar.pipeline.mobile.ui.viewmodel.LocationBased
 import com.android.systemui.statusbar.pipeline.shared.ui.binder.ModernStatusBarViewBinding
 import com.android.systemui.statusbar.pipeline.shared.ui.binder.ModernStatusBarViewVisibilityHelper
 import com.android.systemui.util.kotlin.pairwiseBy
+import kotlin.math.roundToInt
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOf
 
 data class MobileIconColors(@ColorInt val tint: Int, @ColorInt val contrast: Int)
 
@@ -79,11 +79,39 @@ object MobileIconBinder {
         val iconView = view.requireViewById<ImageView>(R.id.mobile_signal)
         val mobileDrawable = SignalDrawable(view.context)
         val bb10CellularDrawable = BB10CellularBarsDrawable(view.context)
+        fun applyRatContainerLayout(tv: TextView, isBB10: Boolean) {
+            val res = view.resources
+            val u = BB10RatTextMapper.resolveGridUnit(res)
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, BB10RatTextMapper.BB10_RAT_TEXT_SIZE_U * u)
+            (networkTypeContainer.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                if (isBB10) {
+                    lp.marginStart = 0
+                    lp.marginEnd = (BB10RatTextMapper.BB10_RAT_TO_BARS_GAP_U * u).roundToInt()
+                    lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                } else if (NewStatusBarIcons.isEnabled) {
+                    lp.marginStart = 0
+                    lp.marginEnd =
+                        res.getDimensionPixelSize(
+                            R.dimen.status_bar_mobile_type_container_margin_end
+                        )
+                    lp.height =
+                        res.getDimensionPixelSize(
+                            R.dimen.status_bar_mobile_container_height_updated
+                        )
+                } else {
+                    val dm = res.displayMetrics
+                    lp.marginStart =
+                        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 2.5f, dm).roundToInt()
+                    lp.marginEnd =
+                        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 1f, dm).roundToInt()
+                    lp.height = res.getDimensionPixelSize(R.dimen.status_bar_mobile_container_height)
+                }
+            }
+        }
         val bb10RatTextView =
             (networkTypeContainer.findViewWithTag<BB10RatTextView>("bb10_rat_text")
                 ?: BB10RatTextView(view.context).also { tv ->
                     tv.tag = "bb10_rat_text"
-                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                     tv.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     tv.isSingleLine = true
                     tv.includeFontPadding = false
@@ -98,9 +126,11 @@ object MobileIconBinder {
                         ),
                     )
                 }).also { tv ->
+                applyRatContainerLayout(tv, BB10UiModeRepository.globalBB10UiEnabled.value)
                 tv.onConfigUpdated = {
-                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    applyRatContainerLayout(tv, BB10UiModeRepository.globalBB10UiEnabled.value)
                     bb10CellularDrawable.invalidateSelf()
+                    networkTypeContainer.requestLayout()
                     iconView.requestLayout()
                 }
             }
@@ -166,8 +196,7 @@ object MobileIconBinder {
                         }
                     }
 
-                    val isBB10Flow =
-                        BB10UiModeRepository.getInstanceOrNull()?.isBB10UiEnabled ?: flowOf(false)
+                    val isBB10Flow = BB10UiModeRepository.globalBB10UiEnabled
 
                     // Set the icon for the triangle (or BB10 stepped vertical bars)
                     launch {
@@ -246,7 +275,7 @@ object MobileIconBinder {
                     launch {
                         combine(
                                 viewModel.networkTypeIcon.distinctUntilChanged(),
-                                isBB10Flow.distinctUntilChanged(),
+                                isBB10Flow,
                             ) { dataTypeId, isBB10 ->
                                 dataTypeId to isBB10
                             }
@@ -257,13 +286,14 @@ object MobileIconBinder {
                                     dataTypeId,
                                 )
                                 val prevVis = networkTypeContainer.visibility
+                                applyRatContainerLayout(bb10RatTextView, isBB10)
                                 if (dataTypeId == null) {
                                     networkTypeView.visibility = GONE
                                     bb10RatTextView.visibility = GONE
                                     networkTypeContainer.visibility = GONE
                                 } else if (isBB10) {
                                     val ratText =
-                                        BB10RatTextMapper.mapRatIconResToText(dataTypeId.resId)
+                                        BB10RatTextMapper.resolveRatText(dataTypeId, view.resources)
                                     if (ratText != null) {
                                         bb10RatTextView.text = ratText
                                         bb10RatTextView.setTextColor(iconTint.value.tint)
@@ -282,6 +312,7 @@ object MobileIconBinder {
                                     networkTypeContainer.visibility = VISIBLE
                                 }
 
+                                networkTypeContainer.requestLayout()
                                 if (prevVis != networkTypeContainer.visibility || isBB10) {
                                     view.requestLayout()
                                 }

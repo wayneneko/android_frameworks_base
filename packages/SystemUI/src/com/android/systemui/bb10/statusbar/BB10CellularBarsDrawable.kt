@@ -7,6 +7,7 @@ package com.android.systemui.bb10.statusbar
 
 import android.content.Context
 import android.content.res.ColorStateList
+import android.content.res.Resources
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -15,6 +16,10 @@ import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import com.android.settingslib.mobile.TelephonyIcons
+import com.android.systemui.common.shared.model.ContentDescription
+import com.android.systemui.common.shared.model.Icon
+import java.util.Locale
+import kotlin.math.min
 
 /**
  * Custom BB10 OS 10.3 stepped vertical cellular signal bars drawable.
@@ -146,9 +151,46 @@ class BB10CellularBarsDrawable(context: Context) : Drawable() {
 }
 
 /**
- * Maps SettingsLib/SystemUI RAT drawable resource IDs to clean compact BB10 sans-serif text labels.
+ * Maps SettingsLib/SystemUI RAT drawable resource IDs to clean compact BB10 sans-serif text labels,
+ * and defines the shared `1440×1440` `1u` RAT badge geometry used identically by the BB10
+ * Lockscreen status bar and Home status bar (single-SIM, dual-SIM stacked, and Compose).
  */
 object BB10RatTextMapper {
+    /** Exact BB10 Lockscreen & Status Bar RAT label font size on the `1440u` grid (`28u`). */
+    const val BB10_RAT_TEXT_SIZE_U = 28f
+
+    /** Exact BB10 Lockscreen & Status Bar horizontal gap between RAT text and signal bars (`5u`). */
+    const val BB10_RAT_TO_BARS_GAP_U = 5f
+
+    /** Resolves `1u` in pixels from the current display short side (`1u = 1px` on `1440×1440`). */
+    @JvmStatic
+    fun resolveGridUnit(resources: Resources): Float {
+        val dm = resources.displayMetrics
+        return (min(dm.widthPixels, dm.heightPixels) / 1440f).coerceAtLeast(0.5f)
+    }
+
+    /**
+     * Resolves the compact BB10 RAT text label for an [Icon.Resource], checking the drawable ID
+     * first and falling back to [ContentDescription] or resource entry name for carrier overrides.
+     */
+    @JvmStatic
+    fun resolveRatText(icon: Icon.Resource, resources: Resources? = null): String? {
+        mapRatIconResToText(icon.resId)?.let { return it }
+        (icon.contentDescription as? ContentDescription.Resource)?.let { cd ->
+            mapContentDescriptionResToText(cd.res)?.let { return it }
+        }
+        if (resources != null && icon.resId != 0) {
+            val entryName =
+                runCatching { resources.getResourceEntryName(icon.resId) }
+                    .getOrNull()
+                    ?.lowercase(Locale.US)
+            if (!entryName.isNullOrEmpty()) {
+                mapEntryNameToText(entryName)?.let { return it }
+            }
+        }
+        return null
+    }
+
     @JvmStatic
     fun mapRatIconResToText(resId: Int): String? =
         when (resId) {
@@ -210,6 +252,45 @@ object BB10RatTextMapper {
             com.android.settingslib.R.drawable.ic_1x_mobiledata,
             com.android.settingslib.R.drawable.ic_1x_mobiledata_updated -> "1X"
 
+            else -> null
+        }
+
+    @JvmStatic
+    fun mapContentDescriptionResToText(stringResId: Int): String? =
+        when (stringResId) {
+            com.android.settingslib.R.string.data_connection_5g_plus -> "5G+"
+            com.android.settingslib.R.string.data_connection_5ge_html -> "5GE"
+            com.android.settingslib.R.string.data_connection_5g -> "5G"
+            com.android.settingslib.R.string.data_connection_4g_lte_plus,
+            com.android.settingslib.R.string.data_connection_lte_plus -> "LTE+"
+            com.android.settingslib.R.string.data_connection_4g_lte,
+            com.android.settingslib.R.string.data_connection_lte -> "LTE"
+            com.android.settingslib.R.string.data_connection_4g_plus -> "4G+"
+            com.android.settingslib.R.string.data_connection_4g -> "4G"
+            com.android.settingslib.R.string.data_connection_3_5g_plus -> "H+"
+            com.android.settingslib.R.string.data_connection_3_5g -> "H"
+            com.android.settingslib.R.string.data_connection_3g -> "3G"
+            com.android.settingslib.R.string.data_connection_edge -> "E"
+            com.android.settingslib.R.string.data_connection_gprs -> "G"
+            com.android.settingslib.R.string.data_connection_cdma -> "1X"
+            else -> null
+        }
+
+    private fun mapEntryNameToText(entryName: String): String? =
+        when {
+            entryName.contains("5g_plus") -> "5G+"
+            entryName.contains("5g_e") || entryName.contains("5ge") -> "5GE"
+            entryName.contains("5g") -> "5G"
+            entryName.contains("lte_plus") -> "LTE+"
+            entryName.contains("lte") -> "LTE"
+            entryName.contains("4g_plus") -> "4G+"
+            entryName.contains("4g") -> "4G"
+            entryName.contains("h_plus") -> "H+"
+            entryName.contains("ic_h_") -> "H"
+            entryName.contains("3g") -> "3G"
+            entryName.contains("1x") -> "1X"
+            entryName.contains("ic_e_") -> "E"
+            entryName.contains("ic_g_") -> "G"
             else -> null
         }
 }

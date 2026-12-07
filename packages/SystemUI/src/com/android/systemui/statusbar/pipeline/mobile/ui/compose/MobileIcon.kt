@@ -27,7 +27,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -47,9 +49,16 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.statusbar.BB10RatTextMapper
 import com.android.systemui.common.ui.compose.Icon
 import com.android.systemui.common.ui.compose.load
 import com.android.systemui.res.R
@@ -89,15 +98,24 @@ fun MobileIcon(state: MobileIconState, modifier: Modifier = Modifier) {
 
 @Composable
 private fun MobileIcon(state: MobileIconState, iconModel: SignalIconModel.CellularTypeIconModel) {
+    val isBB10 by BB10UiModeRepository.globalBB10UiEnabled.collectAsStateWithLifecycle()
     val networkTypeIcon = state.networkTypeIcon
     val roaming = state.roaming
     val activityInVisible = state.activityInVisible
     val activityOutVisible = state.activityOutVisible
     val activityContainerVisible = state.activityContainerVisible
     val contentColor = LocalContentColor.current
-    val spacing = with(LocalDensity.current) { MobileIconDimensions.IconSpacingSp.toDp() }
+    val density = LocalDensity.current
+    val resources = LocalContext.current.resources
+    val u = BB10RatTextMapper.resolveGridUnit(resources)
+    val spacing =
+        if (isBB10) {
+            with(density) { (BB10RatTextMapper.BB10_RAT_TO_BARS_GAP_U * u).toDp() }
+        } else {
+            with(density) { MobileIconDimensions.IconSpacingSp.toDp() }
+        }
 
-    if (activityContainerVisible) {
+    if (!isBB10 && activityContainerVisible) {
         Column {
             ActivityIndicators(
                 isActivityInVisible = activityInVisible,
@@ -108,19 +126,42 @@ private fun MobileIcon(state: MobileIconState, iconModel: SignalIconModel.Cellul
     }
 
     networkTypeIcon?.let { networkIcon ->
-        val height = with(LocalDensity.current) { MobileIconDimensions.IconHeightSp.toDp() }
-        Box(modifier = Modifier.height(height), contentAlignment = Alignment.Center) {
-            Image(
-                painter = painterResource(networkIcon.resId),
-                contentDescription = networkIcon.contentDescription?.load(),
-                modifier = Modifier.height(height),
-                colorFilter = ColorFilter.tint(contentColor, BlendMode.SrcIn),
-                contentScale = ContentScale.FillHeight,
+        val bb10RatText =
+            if (isBB10) BB10RatTextMapper.resolveRatText(networkIcon, resources) else null
+        if (bb10RatText != null) {
+            Text(
+                text = bb10RatText,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
+                style =
+                    TextStyle(
+                        fontSize =
+                            with(density) {
+                                (BB10RatTextMapper.BB10_RAT_TEXT_SIZE_U * u).toSp()
+                            },
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = FontFamily.SansSerif,
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    ),
             )
+        } else {
+            val height = with(density) { MobileIconDimensions.IconHeightSp.toDp() }
+            Box(modifier = Modifier.height(height), contentAlignment = Alignment.Center) {
+                Image(
+                    painter = painterResource(networkIcon.resId),
+                    contentDescription = networkIcon.contentDescription?.load(),
+                    modifier = Modifier.height(height),
+                    colorFilter = ColorFilter.tint(contentColor, BlendMode.SrcIn),
+                    contentScale = ContentScale.FillHeight,
+                )
+            }
         }
     }
 
-    Spacer(Modifier.size(spacing))
+    if (!isBB10 || networkTypeIcon != null) {
+        Spacer(Modifier.size(spacing))
+    }
 
     MobileSignalIcon(viewModel = iconModel, color = contentColor)
 

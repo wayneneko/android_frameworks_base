@@ -20,9 +20,12 @@ import android.content.Context
 import android.content.res.Configuration
 import android.util.AttributeSet
 import android.view.LayoutInflater
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import com.android.keyguard.AlphaOptimizedLinearLayout
+import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.statusbar.BB10RatTextMapper
 import com.android.systemui.kairos.KairosNetwork
 import com.android.systemui.kairos.buildSpec
 import com.android.systemui.res.R
@@ -35,6 +38,7 @@ import com.android.systemui.statusbar.pipeline.mobile.ui.binder.MobileIconBinder
 import com.android.systemui.statusbar.pipeline.mobile.ui.viewmodel.LocationBasedMobileViewModel
 import com.android.systemui.statusbar.pipeline.mobile.ui.viewmodel.LocationBasedMobileViewModelKairos
 import com.android.systemui.statusbar.pipeline.shared.ui.view.ModernStatusBarView
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 
@@ -84,16 +88,23 @@ class ModernStatusBarMobileView(context: Context, attrs: AttributeSet?) :
 
         // RAT indicator container
         requireViewById<FrameLayout>(R.id.mobile_type_container).apply {
-            // marginStart is moved to the outer group
-            (layoutParams as MarginLayoutParams).marginStart = 0
-            (layoutParams as MarginLayoutParams).marginEnd =
-                context.resources.getDimensionPixelSize(
-                    R.dimen.status_bar_mobile_type_container_margin_end
-                )
-            layoutParams.height =
-                context.resources.getDimensionPixelSize(
-                    R.dimen.status_bar_mobile_container_height_updated
-                )
+            val isBB10 = BB10UiModeRepository.globalBB10UiEnabled.value
+            val lp = layoutParams as MarginLayoutParams
+            lp.marginStart = 0
+            if (isBB10) {
+                val u = BB10RatTextMapper.resolveGridUnit(context.resources)
+                lp.marginEnd = (BB10RatTextMapper.BB10_RAT_TO_BARS_GAP_U * u).roundToInt()
+                lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            } else {
+                lp.marginEnd =
+                    context.resources.getDimensionPixelSize(
+                        R.dimen.status_bar_mobile_type_container_margin_end
+                    )
+                lp.height =
+                    context.resources.getDimensionPixelSize(
+                        R.dimen.status_bar_mobile_container_height_updated
+                    )
+            }
         }
 
         // RAT indicator

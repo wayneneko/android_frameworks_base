@@ -25,8 +25,10 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -46,9 +48,16 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.statusbar.BB10RatTextMapper
 import com.android.systemui.common.ui.compose.load
 import com.android.systemui.res.R
 import com.android.systemui.statusbar.pipeline.mobile.ui.model.DualSim
@@ -83,16 +92,25 @@ import kotlin.math.max
 fun StackedMobileIcon(viewModel: StackedMobileIconViewModel, modifier: Modifier = Modifier) {
     val dualSim = viewModel.dualSim ?: return
 
+    val isBB10 by BB10UiModeRepository.globalBB10UiEnabled.collectAsStateWithLifecycle()
     val contentColor = LocalContentColor.current
-    val padding = with(LocalDensity.current) { IconPaddingSp.toDp() }
-    val horizontalArrangement = with(LocalDensity.current) { spacedBy(IconSpacingSp.toDp()) }
+    val density = LocalDensity.current
+    val baseContext = LocalContext.current
+    val u = BB10RatTextMapper.resolveGridUnit(baseContext.resources)
+    val padding = with(density) { IconPaddingSp.toDp() }
+    val horizontalArrangement =
+        if (isBB10) {
+            spacedBy(with(density) { (BB10RatTextMapper.BB10_RAT_TO_BARS_GAP_U * u).toDp() })
+        } else {
+            with(density) { spacedBy(IconSpacingSp.toDp()) }
+        }
 
     Row(
         horizontalArrangement = horizontalArrangement,
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier.padding(horizontal = padding),
     ) {
-        if (viewModel.activityContainerVisible) {
+        if (!isBB10 && viewModel.activityContainerVisible) {
             ActivityIndicators(
                 isActivityInVisible = viewModel.activityInVisible,
                 isActivityOutVisible = viewModel.activityOutVisible,
@@ -102,17 +120,38 @@ fun StackedMobileIcon(viewModel: StackedMobileIconViewModel, modifier: Modifier 
 
         viewModel.networkTypeIcon?.let {
             // Provide the RAT context needed for the resource overlays
-            val ratContext = viewModel.mobileContext ?: LocalContext.current
-            CompositionLocalProvider(LocalContext provides ratContext) {
-                val height = with(LocalDensity.current) { IconHeightSp.toDp() }
-                val paddingEnd = with(LocalDensity.current) { RatIndicatorPaddingSp.toDp() }
-                Image(
-                    painter = painterResource(it.resId),
-                    contentDescription = it.contentDescription?.load(),
-                    modifier = Modifier.height(height).padding(end = paddingEnd),
-                    colorFilter = ColorFilter.tint(contentColor, BlendMode.SrcIn),
-                    contentScale = ContentScale.FillHeight,
+            val ratContext = viewModel.mobileContext ?: baseContext
+            val bb10RatText =
+                if (isBB10) BB10RatTextMapper.resolveRatText(it, ratContext.resources) else null
+            if (bb10RatText != null) {
+                Text(
+                    text = bb10RatText,
+                    color = contentColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    style =
+                        TextStyle(
+                            fontSize =
+                                with(density) {
+                                    (BB10RatTextMapper.BB10_RAT_TEXT_SIZE_U * u).toSp()
+                                },
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = FontFamily.SansSerif,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
                 )
+            } else {
+                CompositionLocalProvider(LocalContext provides ratContext) {
+                    val height = with(LocalDensity.current) { IconHeightSp.toDp() }
+                    val paddingEnd = with(LocalDensity.current) { RatIndicatorPaddingSp.toDp() }
+                    Image(
+                        painter = painterResource(it.resId),
+                        contentDescription = it.contentDescription?.load(),
+                        modifier = Modifier.height(height).padding(end = paddingEnd),
+                        colorFilter = ColorFilter.tint(contentColor, BlendMode.SrcIn),
+                        contentScale = ContentScale.FillHeight,
+                    )
+                }
             }
         }
 
