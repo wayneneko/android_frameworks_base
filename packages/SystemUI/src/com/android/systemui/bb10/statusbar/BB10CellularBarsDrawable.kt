@@ -14,12 +14,16 @@ import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.util.TypedValue
+import com.android.internal.policy.SystemBarUtils
 import com.android.settingslib.mobile.TelephonyIcons
 import com.android.systemui.common.shared.model.ContentDescription
 import com.android.systemui.common.shared.model.Icon
 import java.util.Locale
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Custom BB10 OS 10.3 stepped vertical cellular signal bars drawable.
@@ -31,8 +35,6 @@ import kotlin.math.min
 class BB10CellularBarsDrawable(context: Context) : Drawable() {
 
     private val resources = context.resources
-    private val density: Float
-        get() = resources.displayMetrics.density
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val barRect = RectF()
 
@@ -40,6 +42,17 @@ class BB10CellularBarsDrawable(context: Context) : Drawable() {
     private var maxBars: Int = 4
     private var tintColor: Int = Color.WHITE
     private var drawableAlpha: Int = 255
+
+    private fun resolveGridUnit(): Float = BB10RatTextMapper.resolveGridUnit(resources)
+
+    private fun resolveBarWidthPx(u: Float, bars: Int): Int {
+        val targetU = if (bars >= 5) FIVE_BAR_WIDTH_U else FOUR_BAR_WIDTH_U
+        return (targetU * u).roundToInt().coerceAtLeast(2)
+    }
+
+    private fun resolveGapPx(u: Float): Int = (BAR_GAP_U * u).roundToInt().coerceAtLeast(1)
+
+    private fun resolvePadXPx(u: Float): Int = (HORIZONTAL_PAD_U * u).roundToInt().coerceAtLeast(0)
 
     /**
      * Updates the displayed cellular bar count and active signal level.
@@ -53,42 +66,41 @@ class BB10CellularBarsDrawable(context: Context) : Drawable() {
         if (maxBars == targetBars && activeLevel == clampedLevel) {
             return
         }
-        val sizeChanged = maxBars != targetBars
         maxBars = targetBars
         activeLevel = clampedLevel
-        if (sizeChanged) {
-            // Recompute intrinsic bounds when switching between 4-bar and 5-bar scales.
-            invalidateSelf()
-        } else {
-            invalidateSelf()
-        }
+        invalidateSelf()
     }
 
     override fun getIntrinsicWidth(): Int {
-        val barWidthPx = BAR_WIDTH_DP * density
-        val gapPx = BAR_GAP_DP * density
-        return (maxBars * barWidthPx + (maxBars - 1) * gapPx + HORIZONTAL_PAD_DP * 2f * density)
-            .toInt()
+        val u = resolveGridUnit()
+        val barWidthPx = resolveBarWidthPx(u, maxBars)
+        val gapPx = resolveGapPx(u)
+        val padXPx = resolvePadXPx(u)
+        return maxBars * barWidthPx + (maxBars - 1) * gapPx + padXPx * 2
     }
 
     override fun getIntrinsicHeight(): Int {
-        return (ICON_HEIGHT_DP * density).toInt()
+        val u = resolveGridUnit()
+        return (ICON_HEIGHT_U * u).roundToInt().coerceAtLeast(8)
     }
 
     override fun draw(canvas: Canvas) {
         val b = bounds
         if (b.isEmpty) return
 
-        val padX = HORIZONTAL_PAD_DP * density
-        val padBottom = VERTICAL_BOTTOM_PAD_DP * density
-        val padTop = VERTICAL_TOP_PAD_DP * density
-        val availWidth = (b.width() - padX * 2f).coerceAtLeast(1f)
-        val availHeight = (b.height() - padTop - padBottom).coerceAtLeast(1f)
+        val u = resolveGridUnit()
+        val padX = resolvePadXPx(u)
+        val padBottom = (VERTICAL_BOTTOM_PAD_U * u).roundToInt().coerceAtLeast(1)
+        val padTop = (VERTICAL_TOP_PAD_U * u).roundToInt().coerceAtLeast(1)
+        val availWidth = (b.width() - padX * 2).coerceAtLeast(maxBars)
+        val availHeight = (b.height() - padTop - padBottom).coerceAtLeast(4)
 
-        val gapPx = BAR_GAP_DP * density
+        val gapPx = resolveGapPx(u)
         val totalGaps = gapPx * (maxBars - 1)
-        val barWidth = ((availWidth - totalGaps) / maxBars).coerceAtLeast(1f)
-        val cornerRadius = CORNER_RADIUS_DP * density
+        val barWidth = ((availWidth - totalGaps) / maxBars).coerceAtLeast(1)
+        val totalBarsSpan = maxBars * barWidth + totalGaps
+        val startX = b.left + padX + ((availWidth - totalBarsSpan) / 2)
+        val cornerRadius = CORNER_RADIUS_U * u
 
         val baseRgb = tintColor and 0x00FFFFFF
         val baseAlpha = (Color.alpha(tintColor) * drawableAlpha) / 255
@@ -96,16 +108,27 @@ class BB10CellularBarsDrawable(context: Context) : Drawable() {
         val inactiveAlpha = (baseAlpha * UNFILLED_ALPHA).toInt().coerceIn(0, 255)
         val inactiveColor = (inactiveAlpha shl 24) or baseRgb
 
-        val bottomY = b.bottom - padBottom
+        val bottomY = (b.bottom - padBottom).toFloat()
+        val minBarHeight =
+            (availHeight * if (maxBars >= 5) FIVE_BAR_MIN_FRACTION else FOUR_BAR_MIN_FRACTION)
+                .roundToInt()
+                .coerceAtLeast(2)
         for (i in 0 until maxBars) {
-            val heightFraction =
-                MIN_BAR_FRACTION + (1f - MIN_BAR_FRACTION) * (i.toFloat() / (maxBars - 1).toFloat())
-            val barHeight = availHeight * heightFraction
-            val left = b.left + padX + i * (barWidth + gapPx)
-            val top = bottomY - barHeight
+            val barHeight =
+                if (i == maxBars - 1) {
+                    availHeight
+                } else {
+                    (minBarHeight +
+                            (availHeight - minBarHeight) *
+                                (i.toFloat() / (maxBars - 1).toFloat()))
+                        .roundToInt()
+                        .coerceIn(minBarHeight, availHeight)
+                }
+            val left = (startX + i * (barWidth + gapPx)).toFloat()
+            val top = bottomY - barHeight.toFloat()
 
             barPaint.color = if (i < activeLevel) activeColor else inactiveColor
-            barRect.set(left, top, left + barWidth, bottomY)
+            barRect.set(left, top, left + barWidth.toFloat(), bottomY)
             canvas.drawRoundRect(barRect, cornerRadius, cornerRadius, barPaint)
         }
     }
@@ -138,35 +161,89 @@ class BB10CellularBarsDrawable(context: Context) : Drawable() {
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 
     companion object {
-        private const val ICON_HEIGHT_DP = 13.5f
-        private const val BAR_WIDTH_DP = 2.2f
-        private const val BAR_GAP_DP = 1.35f
-        private const val HORIZONTAL_PAD_DP = 0.5f
-        private const val VERTICAL_TOP_PAD_DP = 1.0f
-        private const val VERTICAL_BOTTOM_PAD_DP = 1.0f
-        private const val CORNER_RADIUS_DP = 0.5f
-        private const val MIN_BAR_FRACTION = 0.28f
-        private const val UNFILLED_ALPHA = 0.32f
+        /** Full drawable height (`32u` => `y = 15..47` in `62px` status bar; bottom bar at `46px`). */
+        const val ICON_HEIGHT_U = 32f
+        const val FOUR_BAR_WIDTH_U = 6f
+        const val FIVE_BAR_WIDTH_U = 5f
+        const val BAR_GAP_U = 3f
+        const val HORIZONTAL_PAD_U = 0f
+        const val VERTICAL_TOP_PAD_U = 4f
+        const val VERTICAL_BOTTOM_PAD_U = 1f
+        const val CORNER_RADIUS_U = 1.0f
+        const val FOUR_BAR_MIN_FRACTION = 0.333f
+        const val FIVE_BAR_MIN_FRACTION = 0.259f
+        const val UNFILLED_ALPHA = 0.32f
     }
 }
 
 /**
  * Maps SettingsLib/SystemUI RAT drawable resource IDs to clean compact BB10 sans-serif text labels,
- * and defines the shared `1440×1440` `1u` RAT badge geometry used identically by the BB10
- * Lockscreen status bar and Home status bar (single-SIM, dual-SIM stacked, and Compose).
+ * and defines the shared `1440×1440` `1u` RAT badge geometry and baseline alignment used across the
+ * BB10 Lockscreen status bar and Home status bar (single-SIM, dual-SIM stacked, and Compose).
  */
 object BB10RatTextMapper {
-    /** Exact BB10 Lockscreen & Status Bar RAT label font size on the `1440u` grid (`28u`). */
+    /** Lockscreen 2-row header (`72u` Row 1) RAT label font size (`28u`). */
     const val BB10_RAT_TEXT_SIZE_U = 28f
 
-    /** Exact BB10 Lockscreen & Status Bar horizontal gap between RAT text and signal bars (`5u`). */
-    const val BB10_RAT_TO_BARS_GAP_U = 5f
+    /**
+     * Home single-row status bar (`62px` @ `416dpi`) RAT label font size (`25.5u`), matching the
+     * visual glyph height of the center clock's `"上午"` / `"下午"` span (`16.5sp * 0.52`).
+     */
+    const val BB10_STATUS_BAR_RAT_TEXT_SIZE_U = 25.5f
+
+    /** Horizontal gap between BB10 RAT label and cellular signal bars (`10u` @ `1440×1440`). */
+    const val BB10_RAT_TO_BARS_GAP_U = 10f
+
+    /** Unified BB10 mobile container outer horizontal margins (`7u` start, `0u` end for 13px left/right edge symmetry). */
+    const val BB10_MOBILE_CONTAINER_MARGIN_START_U = 7f
+    const val BB10_MOBILE_CONTAINER_MARGIN_END_U = 0f
+
+    private val CLOCK_LIGHT_TYPEFACE: Typeface by lazy {
+        Typeface.create("sans-serif-light", Typeface.NORMAL)
+    }
+    private val RAT_MEDIUM_TYPEFACE: Typeface by lazy {
+        Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    }
 
     /** Resolves `1u` in pixels from the current display short side (`1u = 1px` on `1440×1440`). */
     @JvmStatic
     fun resolveGridUnit(resources: Resources): Float {
         val dm = resources.displayMetrics
         return (min(dm.widthPixels, dm.heightPixels) / 1440f).coerceAtLeast(0.5f)
+    }
+
+    /**
+     * Computes the downward vertical translation (in px) for a vertically-centered BB10 status bar
+     * RAT label (`"LTE"`, `"5G"`, etc.) so its baseline aligns directly with the center clock's
+     * `"上午"` / `"下午"` baseline and the bottom base of the cellular signal bars.
+     */
+    @JvmStatic
+    fun resolveStatusBarRatTranslationYPx(context: Context): Float {
+        val res = context.resources
+        val u = resolveGridUnit(res)
+        val dm = res.displayMetrics
+        val desiredClockPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 16.5f, dm)
+        val sbHeight = SystemBarUtils.getStatusBarHeight(context)
+        val maxClockPx = if (sbHeight > 0) sbHeight * 0.78f else desiredClockPx
+        val clockTextSizePx = min(desiredClockPx, maxClockPx)
+
+        val clockPaint =
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = CLOCK_LIGHT_TYPEFACE
+                textSize = clockTextSizePx
+            }
+        val clockFm = clockPaint.fontMetrics
+        val clockBaselineFromCenter = (-clockFm.ascent - clockFm.descent) * 0.5f
+
+        val ratPaint =
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = RAT_MEDIUM_TYPEFACE
+                textSize = BB10_STATUS_BAR_RAT_TEXT_SIZE_U * u
+            }
+        val ratFm = ratPaint.fontMetrics
+        val ratBaselineFromCenter = (-ratFm.ascent - ratFm.descent) * 0.5f
+
+        return (clockBaselineFromCenter - ratBaselineFromCenter + 0.5f * u).coerceIn(0f, 12f * u)
     }
 
     /**

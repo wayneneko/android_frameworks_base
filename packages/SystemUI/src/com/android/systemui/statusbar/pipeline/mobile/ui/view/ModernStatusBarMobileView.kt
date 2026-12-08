@@ -25,6 +25,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import com.android.keyguard.AlphaOptimizedLinearLayout
 import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.statusbar.BB10CellularBarsDrawable
 import com.android.systemui.bb10.statusbar.BB10RatTextMapper
 import com.android.systemui.kairos.KairosNetwork
 import com.android.systemui.kairos.buildSpec
@@ -65,36 +66,48 @@ class ModernStatusBarMobileView(context: Context, attrs: AttributeSet?) :
      * into the layout xml when the flag is rolled out fully
      */
     fun configureLayoutForNewStatusBarIcons() {
+        val isBB10 = BB10UiModeRepository.globalBB10UiEnabled.value
+        val u = BB10RatTextMapper.resolveGridUnit(context.resources)
+
         // Margins around the entire container
         requireViewById<AlphaOptimizedLinearLayout>(R.id.mobile_group).apply {
             val lp = layoutParams as MarginLayoutParams
-            lp.marginStart =
-                context.resources.getDimensionPixelSize(
-                    R.dimen.status_bar_mobile_container_margin_start
-                )
-            lp.marginEnd =
-                context.resources.getDimensionPixelSize(
-                    R.dimen.status_bar_mobile_container_margin_end
-                )
+            if (isBB10) {
+                lp.marginStart =
+                    (BB10RatTextMapper.BB10_MOBILE_CONTAINER_MARGIN_START_U * u).roundToInt()
+                lp.marginEnd =
+                    (BB10RatTextMapper.BB10_MOBILE_CONTAINER_MARGIN_END_U * u).roundToInt()
+            } else {
+                lp.marginStart =
+                    context.resources.getDimensionPixelSize(
+                        R.dimen.status_bar_mobile_container_margin_start
+                    )
+                lp.marginEnd =
+                    context.resources.getDimensionPixelSize(
+                        R.dimen.status_bar_mobile_container_margin_end
+                    )
+            }
         }
 
-        // triangle
+        // triangle / BB10 cellular bars
         requireViewById<ImageView>(R.id.mobile_signal).apply {
             layoutParams.height =
-                context.resources.getDimensionPixelSize(
-                    R.dimen.status_bar_mobile_signal_size_updated
-                )
+                if (isBB10) {
+                    (BB10CellularBarsDrawable.ICON_HEIGHT_U * u).roundToInt().coerceAtLeast(8)
+                } else {
+                    context.resources.getDimensionPixelSize(
+                        R.dimen.status_bar_mobile_signal_size_updated
+                    )
+                }
         }
 
         // RAT indicator container
         requireViewById<FrameLayout>(R.id.mobile_type_container).apply {
-            val isBB10 = BB10UiModeRepository.globalBB10UiEnabled.value
             val lp = layoutParams as MarginLayoutParams
             lp.marginStart = 0
             if (isBB10) {
-                val u = BB10RatTextMapper.resolveGridUnit(context.resources)
                 lp.marginEnd = (BB10RatTextMapper.BB10_RAT_TO_BARS_GAP_U * u).roundToInt()
-                lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                lp.height = ViewGroup.LayoutParams.MATCH_PARENT
             } else {
                 lp.marginEnd =
                     context.resources.getDimensionPixelSize(

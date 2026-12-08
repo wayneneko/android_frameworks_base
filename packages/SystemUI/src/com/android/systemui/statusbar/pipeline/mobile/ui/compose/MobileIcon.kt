@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.statusbar.BB10CellularBarsDrawable
 import com.android.systemui.bb10.statusbar.BB10RatTextMapper
 import com.android.systemui.common.ui.compose.Icon
 import com.android.systemui.common.ui.compose.load
@@ -65,6 +66,7 @@ import com.android.systemui.res.R
 import com.android.systemui.statusbar.pipeline.mobile.domain.model.SignalIconModel
 import com.android.systemui.statusbar.pipeline.mobile.ui.viewmodel.MobileIconState
 import com.android.systemui.statusbar.pipeline.shared.ui.composable.ActivityIndicators
+import kotlin.math.roundToInt
 
 /** Composable for displaying a single mobile icon. */
 @Composable
@@ -106,8 +108,11 @@ private fun MobileIcon(state: MobileIconState, iconModel: SignalIconModel.Cellul
     val activityContainerVisible = state.activityContainerVisible
     val contentColor = LocalContentColor.current
     val density = LocalDensity.current
-    val resources = LocalContext.current.resources
+    val baseContext = LocalContext.current
+    val resources = baseContext.resources
     val u = BB10RatTextMapper.resolveGridUnit(resources)
+    val ratTranslationYPx =
+        if (isBB10) BB10RatTextMapper.resolveStatusBarRatTranslationYPx(baseContext) else 0f
     val spacing =
         if (isBB10) {
             with(density) { (BB10RatTextMapper.BB10_RAT_TO_BARS_GAP_U * u).toDp() }
@@ -134,11 +139,12 @@ private fun MobileIcon(state: MobileIconState, iconModel: SignalIconModel.Cellul
                 color = contentColor,
                 maxLines = 1,
                 softWrap = false,
+                modifier = Modifier.graphicsLayer { translationY = ratTranslationYPx },
                 style =
                     TextStyle(
                         fontSize =
                             with(density) {
-                                (BB10RatTextMapper.BB10_RAT_TEXT_SIZE_U * u).toSp()
+                                (BB10RatTextMapper.BB10_STATUS_BAR_RAT_TEXT_SIZE_U * u).toSp()
                             },
                         fontWeight = FontWeight.Medium,
                         fontFamily = FontFamily.SansSerif,
@@ -163,7 +169,11 @@ private fun MobileIcon(state: MobileIconState, iconModel: SignalIconModel.Cellul
         Spacer(Modifier.size(spacing))
     }
 
-    MobileSignalIcon(viewModel = iconModel, color = contentColor)
+    if (isBB10) {
+        BB10MobileSignalIcon(viewModel = iconModel, color = contentColor, u = u)
+    } else {
+        MobileSignalIcon(viewModel = iconModel, color = contentColor)
+    }
 
     if (roaming) {
         Spacer(Modifier.size(spacing))
@@ -178,6 +188,77 @@ private fun MobileIcon(state: MobileIconState, iconModel: SignalIconModel.Cellul
             colorFilter = ColorFilter.tint(contentColor, BlendMode.SrcIn),
             contentScale = ContentScale.FillHeight,
         )
+    }
+}
+
+/** Composable for rendering crisp integer-snapped BB10 mobile signal bars */
+@Composable
+private fun BB10MobileSignalIcon(
+    viewModel: SignalIconModel.CellularTypeIconModel,
+    color: Color,
+    u: Float,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val numberOfBars = (viewModel.numberOfLevels - 1).coerceIn(4, 5)
+    val barWidthPx =
+        ((if (numberOfBars >= 5) {
+                BB10CellularBarsDrawable.FIVE_BAR_WIDTH_U
+            } else {
+                BB10CellularBarsDrawable.FOUR_BAR_WIDTH_U
+            }) * u)
+            .roundToInt()
+            .coerceAtLeast(2)
+    val gapPx = (BB10CellularBarsDrawable.BAR_GAP_U * u).roundToInt().coerceAtLeast(1)
+    val padXPx = (BB10CellularBarsDrawable.HORIZONTAL_PAD_U * u).roundToInt().coerceAtLeast(0)
+    val heightPx = (BB10CellularBarsDrawable.ICON_HEIGHT_U * u).roundToInt().coerceAtLeast(8)
+    val widthPx = numberOfBars * barWidthPx + (numberOfBars - 1) * gapPx + padXPx * 2
+
+    val width = with(density) { widthPx.toDp() }
+    val height = with(density) { heightPx.toDp() }
+
+    Canvas(modifier.width(width).height(height)) {
+        val rtl = layoutDirection == LayoutDirection.Rtl
+        val padBottom =
+            (BB10CellularBarsDrawable.VERTICAL_BOTTOM_PAD_U * u).roundToInt().coerceAtLeast(1)
+        val padTop =
+            (BB10CellularBarsDrawable.VERTICAL_TOP_PAD_U * u).roundToInt().coerceAtLeast(1)
+        val availHeight = (heightPx - padTop - padBottom).coerceAtLeast(4)
+        val bottomY = (heightPx - padBottom).toFloat()
+        val minBarHeight =
+            (availHeight *
+                    if (numberOfBars >= 5) {
+                        BB10CellularBarsDrawable.FIVE_BAR_MIN_FRACTION
+                    } else {
+                        BB10CellularBarsDrawable.FOUR_BAR_MIN_FRACTION
+                    })
+                .roundToInt()
+                .coerceAtLeast(2)
+        val corner = CornerRadius(BB10CellularBarsDrawable.CORNER_RADIUS_U * u)
+        val inactiveColor = color.copy(alpha = BB10CellularBarsDrawable.UNFILLED_ALPHA)
+
+        scale(if (rtl) -1f else 1f, 1f) {
+            for (i in 0 until numberOfBars) {
+                val barHeight =
+                    if (i == numberOfBars - 1) {
+                        availHeight
+                    } else {
+                        (minBarHeight +
+                                (availHeight - minBarHeight) *
+                                    (i.toFloat() / (numberOfBars - 1).toFloat()))
+                            .roundToInt()
+                            .coerceIn(minBarHeight, availHeight)
+                    }
+                val left = (padXPx + i * (barWidthPx + gapPx)).toFloat()
+                val top = bottomY - barHeight.toFloat()
+                drawRoundRect(
+                    color = if (i < viewModel.level) color else inactiveColor,
+                    topLeft = Offset(left, top),
+                    size = Size(barWidthPx.toFloat(), barHeight.toFloat()),
+                    cornerRadius = corner,
+                )
+            }
+        }
     }
 }
 
