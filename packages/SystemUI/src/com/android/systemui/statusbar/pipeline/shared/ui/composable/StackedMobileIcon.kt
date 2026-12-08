@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.android.systemui.bb10.BB10UiModeRepository
+import com.android.systemui.bb10.statusbar.BB10CellularBarsDrawable
 import com.android.systemui.bb10.statusbar.BB10RatTextMapper
 import com.android.systemui.common.ui.compose.load
 import com.android.systemui.res.R
@@ -83,6 +84,7 @@ import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobil
 import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobileIconDimensions.RoamingIconPaddingTopSp
 import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobileIconDimensions.SecondaryBarHeightSp
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * The dual sim icon that shows both connections stacked vertically with the active connection on
@@ -97,7 +99,24 @@ fun StackedMobileIcon(viewModel: StackedMobileIconViewModel, modifier: Modifier 
     val density = LocalDensity.current
     val baseContext = LocalContext.current
     val u = BB10RatTextMapper.resolveGridUnit(baseContext.resources)
-    val padding = with(density) { IconPaddingSp.toDp() }
+    val ratTranslationYPx =
+        if (isBB10) BB10RatTextMapper.resolveStatusBarRatTranslationYPx(baseContext) else 0f
+    val rowModifier =
+        if (isBB10) {
+            modifier.padding(
+                start =
+                    with(density) {
+                        (BB10RatTextMapper.BB10_MOBILE_CONTAINER_MARGIN_START_U * u).toDp()
+                    },
+                end =
+                    with(density) {
+                        (BB10RatTextMapper.BB10_MOBILE_CONTAINER_MARGIN_END_U * u).toDp()
+                    },
+            )
+        } else {
+            val padding = with(density) { IconPaddingSp.toDp() }
+            modifier.padding(horizontal = padding)
+        }
     val horizontalArrangement =
         if (isBB10) {
             spacedBy(with(density) { (BB10RatTextMapper.BB10_RAT_TO_BARS_GAP_U * u).toDp() })
@@ -108,7 +127,7 @@ fun StackedMobileIcon(viewModel: StackedMobileIconViewModel, modifier: Modifier 
     Row(
         horizontalArrangement = horizontalArrangement,
         verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier.padding(horizontal = padding),
+        modifier = rowModifier,
     ) {
         if (!isBB10 && viewModel.activityContainerVisible) {
             ActivityIndicators(
@@ -129,11 +148,12 @@ fun StackedMobileIcon(viewModel: StackedMobileIconViewModel, modifier: Modifier 
                     color = contentColor,
                     maxLines = 1,
                     softWrap = false,
+                    modifier = Modifier.graphicsLayer { translationY = ratTranslationYPx },
                     style =
                         TextStyle(
                             fontSize =
                                 with(density) {
-                                    (BB10RatTextMapper.BB10_RAT_TEXT_SIZE_U * u).toSp()
+                                    (BB10RatTextMapper.BB10_STATUS_BAR_RAT_TEXT_SIZE_U * u).toSp()
                                 },
                             fontWeight = FontWeight.Medium,
                             fontFamily = FontFamily.SansSerif,
@@ -155,11 +175,20 @@ fun StackedMobileIcon(viewModel: StackedMobileIconViewModel, modifier: Modifier 
             }
         }
 
-        StackedMobileIcon(
-            viewModel = dualSim,
-            color = contentColor,
-            contentDescription = viewModel.contentDescription,
-        )
+        if (isBB10) {
+            BB10StackedMobileSignalBars(
+                dualSim = dualSim,
+                color = contentColor,
+                u = u,
+                contentDescription = viewModel.contentDescription,
+            )
+        } else {
+            StackedMobileIcon(
+                viewModel = dualSim,
+                color = contentColor,
+                contentDescription = viewModel.contentDescription,
+            )
+        }
 
         if (viewModel.roaming) {
             val height = with(LocalDensity.current) { RoamingIconHeightSp.toDp() }
@@ -171,6 +200,96 @@ fun StackedMobileIcon(viewModel: StackedMobileIconViewModel, modifier: Modifier 
                 colorFilter = ColorFilter.tint(contentColor, BlendMode.SrcIn),
                 contentScale = ContentScale.FillHeight,
             )
+        }
+    }
+}
+
+@Composable
+private fun BB10StackedMobileSignalBars(
+    dualSim: DualSim,
+    color: Color,
+    u: Float,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val numberOfBars =
+        (max(dualSim.primary.numberOfLevels, dualSim.secondary.numberOfLevels) - 1).coerceIn(4, 5)
+    val barWidthPx =
+        ((if (numberOfBars >= 5) {
+                BB10CellularBarsDrawable.FIVE_BAR_WIDTH_U
+            } else {
+                BB10CellularBarsDrawable.FOUR_BAR_WIDTH_U
+            }) * u)
+            .roundToInt()
+            .coerceAtLeast(2)
+    val gapPx = (BB10CellularBarsDrawable.BAR_GAP_U * u).roundToInt().coerceAtLeast(1)
+    val padXPx = (BB10CellularBarsDrawable.HORIZONTAL_PAD_U * u).roundToInt().coerceAtLeast(0)
+    val heightPx = (BB10CellularBarsDrawable.ICON_HEIGHT_U * u).roundToInt().coerceAtLeast(8)
+    val widthPx = numberOfBars * barWidthPx + (numberOfBars - 1) * gapPx + padXPx * 2
+
+    val widthDp = with(density) { widthPx.toDp() }
+    val heightDp = with(density) { heightPx.toDp() }
+
+    Canvas(
+        modifier
+            .width(widthDp)
+            .height(heightDp)
+            .semantics { contentDescription?.let { this.contentDescription = it } }
+    ) {
+        val rtl = layoutDirection == LayoutDirection.Rtl
+        val padBottomPx =
+            (BB10CellularBarsDrawable.VERTICAL_BOTTOM_PAD_U * u).roundToInt().coerceAtLeast(1)
+        val padTopPx =
+            (BB10CellularBarsDrawable.VERTICAL_TOP_PAD_U * u).roundToInt().coerceAtLeast(1)
+        val secondaryHeightPx = (3.5f * u).roundToInt().coerceAtLeast(2)
+        val tierGapPx = (2f * u).roundToInt().coerceAtLeast(1)
+
+        val secondaryBottomY = heightPx - padBottomPx
+        val secondaryTopY = (secondaryBottomY - secondaryHeightPx).coerceAtLeast(padTopPx)
+        val primaryBottomY = (secondaryTopY - tierGapPx).coerceAtLeast(padTopPx + 4)
+        val primaryMaxHeight = (primaryBottomY - padTopPx).coerceAtLeast(4)
+        val primaryMinHeight = (primaryMaxHeight * 0.30f).roundToInt().coerceAtLeast(2)
+
+        val corner = CornerRadius(BB10CellularBarsDrawable.CORNER_RADIUS_U * u)
+        val inactiveColor = color.copy(alpha = BB10CellularBarsDrawable.UNFILLED_ALPHA)
+        val primaryBarsCount = (dualSim.primary.numberOfLevels - 1).coerceIn(1, numberOfBars)
+        val secondaryBarsCount = (dualSim.secondary.numberOfLevels - 1).coerceIn(1, numberOfBars)
+
+        scale(if (rtl) -1f else 1f, 1f) {
+            for (i in 0 until numberOfBars) {
+                val barIndex1 = i + 1
+                val left = (padXPx + i * (barWidthPx + gapPx)).toFloat()
+
+                if (barIndex1 <= secondaryBarsCount) {
+                    drawRoundRect(
+                        color = if (dualSim.secondary.level >= barIndex1) color else inactiveColor,
+                        topLeft = Offset(left, secondaryTopY.toFloat()),
+                        size = Size(barWidthPx.toFloat(), secondaryHeightPx.toFloat()),
+                        cornerRadius = corner,
+                    )
+                }
+
+                if (barIndex1 <= primaryBarsCount) {
+                    val barH =
+                        if (i == numberOfBars - 1) {
+                            primaryMaxHeight
+                        } else {
+                            (primaryMinHeight +
+                                    (primaryMaxHeight - primaryMinHeight) *
+                                        (i.toFloat() / (numberOfBars - 1).toFloat()))
+                                .roundToInt()
+                                .coerceIn(primaryMinHeight, primaryMaxHeight)
+                        }
+                    val top = (primaryBottomY - barH).toFloat()
+                    drawRoundRect(
+                        color = if (dualSim.primary.level >= barIndex1) color else inactiveColor,
+                        topLeft = Offset(left, top),
+                        size = Size(barWidthPx.toFloat(), barH.toFloat()),
+                        cornerRadius = corner,
+                    )
+                }
+            }
         }
     }
 }

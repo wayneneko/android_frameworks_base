@@ -387,6 +387,7 @@ fun StatusBarRoot(
                         StatusBarLocation.HOME,
                         peekOverrideDispatcher,
                     )
+                bb10LeftDarkIconManager.setIsDemoable(false)
                 bb10LeftStatusIcons.repeatWhenAttached {
                     var isGroupAttached = false
                     try {

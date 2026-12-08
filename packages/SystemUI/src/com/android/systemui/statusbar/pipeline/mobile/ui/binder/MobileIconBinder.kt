@@ -82,12 +82,43 @@ object MobileIconBinder {
         fun applyRatContainerLayout(tv: TextView, isBB10: Boolean) {
             val res = view.resources
             val u = BB10RatTextMapper.resolveGridUnit(res)
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, BB10RatTextMapper.BB10_RAT_TEXT_SIZE_U * u)
+            tv.setTextSize(
+                TypedValue.COMPLEX_UNIT_PX,
+                BB10RatTextMapper.BB10_STATUS_BAR_RAT_TEXT_SIZE_U * u,
+            )
+            tv.translationY =
+                if (isBB10) BB10RatTextMapper.resolveStatusBarRatTranslationYPx(view.context) else 0f
+            (mobileGroupView.layoutParams as? ViewGroup.MarginLayoutParams)?.let { groupLp ->
+                if (isBB10) {
+                    groupLp.marginStart =
+                        (BB10RatTextMapper.BB10_MOBILE_CONTAINER_MARGIN_START_U * u).roundToInt()
+                    groupLp.marginEnd =
+                        (BB10RatTextMapper.BB10_MOBILE_CONTAINER_MARGIN_END_U * u).roundToInt()
+                } else if (NewStatusBarIcons.isEnabled) {
+                    groupLp.marginStart =
+                        res.getDimensionPixelSize(R.dimen.status_bar_mobile_container_margin_start)
+                    groupLp.marginEnd =
+                        res.getDimensionPixelSize(R.dimen.status_bar_mobile_container_margin_end)
+                } else {
+                    groupLp.marginStart = 0
+                    groupLp.marginEnd = 0
+                }
+            }
+            iconView.layoutParams?.let { signalLp ->
+                signalLp.height =
+                    if (isBB10) {
+                        (BB10CellularBarsDrawable.ICON_HEIGHT_U * u).roundToInt().coerceAtLeast(8)
+                    } else if (NewStatusBarIcons.isEnabled) {
+                        res.getDimensionPixelSize(R.dimen.status_bar_mobile_signal_size_updated)
+                    } else {
+                        res.getDimensionPixelSize(R.dimen.status_bar_mobile_signal_size)
+                    }
+            }
             (networkTypeContainer.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
                 if (isBB10) {
                     lp.marginStart = 0
                     lp.marginEnd = (BB10RatTextMapper.BB10_RAT_TO_BARS_GAP_U * u).roundToInt()
-                    lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                    lp.height = ViewGroup.LayoutParams.MATCH_PARENT
                 } else if (NewStatusBarIcons.isEnabled) {
                     lp.marginStart = 0
                     lp.marginEnd =
@@ -260,6 +291,7 @@ object MobileIconBinder {
                                 }
 
                                 if (shouldRequestLayout) {
+                                    applyRatContainerLayout(bb10RatTextView, isBB10)
                                     iconView.requestLayout()
                                 }
                             }

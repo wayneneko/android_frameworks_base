@@ -143,6 +143,10 @@ public class IconManager implements DemoModeCommandReceiver {
         return mDemoable;
     }
 
+    public void setIsDemoable(boolean demoable) {
+        mDemoable = demoable;
+    }
+
     void setController(StatusBarIconController controller) {
         mController = controller;
     }
@@ -393,6 +397,9 @@ public class IconManager implements DemoModeCommandReceiver {
 
     @Override
     public void onDemoModeStarted() {
+        if (!mDemoable) {
+            return;
+        }
         mIsInDemoMode = true;
         if (mDemoStatusIcons == null) {
             mDemoStatusIcons = createDemoStatusIcons();
