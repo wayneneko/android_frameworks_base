@@ -461,6 +461,11 @@ class AppCompatSizeCompatModePolicy {
      *         aspect ratio.
      */
     boolean shouldCreateAppCompatDisplayInsets() {
+        if (mActivityRecord.mAtmService.mSquareScreenCompatPolicy != null
+                && mActivityRecord.mAtmService.mSquareScreenCompatPolicy
+                        .shouldSuppressSizeCompat(mActivityRecord)) {
+            return false;
+        }
         if (mActivityRecord.mAppCompatController.getAspectRatioOverrides()
                 .hasFullscreenOverride()) {
             // If the user has forced the applications aspect ratio to be fullscreen, don't use size

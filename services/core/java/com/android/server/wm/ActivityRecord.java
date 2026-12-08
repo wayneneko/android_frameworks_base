@@ -7794,11 +7794,6 @@ final class ActivityRecord extends WindowToken {
                     Math.min(resolvedConfig.screenWidthDp, resolvedConfig.screenHeightDp);
         }
 
-        if (mAtmService.mSquareScreenCompatPolicy != null) {
-            mAtmService.mSquareScreenCompatPolicy.finalizeActivityConfigIfNeeded(
-                    this, newParentConfiguration, resolvedConfig);
-        }
-
         // Assign configuration sequence number into hierarchy because there is a different way than
         // ensureActivityConfiguration() in this class that uses configuration in WindowState during
         // layout traversals.
@@ -7845,6 +7840,10 @@ final class ActivityRecord extends WindowToken {
                 hasFixedRotationTransform(),
                 getAppCompatDisplayInsets() != null,
                 task);
+        if (mAtmService.mSquareScreenCompatPolicy != null) {
+            mAtmService.mSquareScreenCompatPolicy.finalizeActivityConfigIfNeeded(
+                    this, newParentConfiguration, resolvedConfig);
+        }
         sandboxPolicy.resetTmpOverrides();
 
         logAppCompatState();

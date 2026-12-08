@@ -5,6 +5,7 @@
 
 package com.android.server.wm;
 
+import static android.app.ActivityManager.PROCESS_STATE_IMPORTANT_FOREGROUND;
 import static android.app.WindowConfiguration.ACTIVITY_TYPE_STANDARD;
 import static android.app.WindowConfiguration.ACTIVITY_TYPE_UNDEFINED;
 import static android.app.WindowConfiguration.ROTATION_UNDEFINED;
@@ -15,6 +16,8 @@ import static android.content.pm.ActivityInfo.OVERRIDE_ENABLE_INSETS_DECOUPLED_C
 import static android.content.res.Configuration.ORIENTATION_LANDSCAPE;
 import static android.content.res.Configuration.ORIENTATION_PORTRAIT;
 import static android.view.Display.DEFAULT_DISPLAY;
+import static android.view.Surface.ROTATION_270;
+import static android.view.Surface.ROTATION_90;
 
 import android.annotation.NonNull;
 import android.annotation.Nullable;
@@ -36,12 +39,16 @@ import android.util.ArraySet;
 import android.util.DisplayMetrics;
 import android.util.Slog;
 import android.util.SparseArray;
-import android.view.DisplayInfo;
+import android.util.SparseIntArray;
 
 import com.android.internal.R;
+import com.android.internal.annotations.GuardedBy;
+import com.android.server.LocalServices;
+import com.android.server.pm.UserManagerInternal;
 
 import java.io.PrintWriter;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -51,9 +58,8 @@ import java.util.Set;
  * Universal, resolution-independent per-app and embedded mini-program screen compatibility policy
  * for square and near-square displays (1:1, 6:5, 5:4, 4:3, etc.).
  *
- * <p>Rather than hardcoding device-specific DPI constants, target logical dimensions in {@code dp}
- * are read from framework RRO resources ({@code config_squareScreenCompat*}) and mapped dynamically
- * to any physical panel resolution:
+ * <p>Target logical dimensions in {@code dp} are read from framework RRO resources
+ * ({@code config_squareScreenCompat*}) and mapped dynamically to any physical panel resolution:
  * <ul>
  *     <li>{@link #MODE_DEFAULT}: Native fullscreen at system density.
  *     <li>{@link #MODE_FOLD_600}: Fullscreen without black bars, scaling {@code densityDpi} so
@@ -69,12 +75,14 @@ final class SquareScreenCompatPolicy {
 
     private static final String TAG = "SquareScreenCompat";
 
-    static final String SECURE_KEY_PACKAGES = "square_screen_compat_packages";
-    static final String SECURE_KEY_MINI_PROGRAM = "square_screen_compat_wechat_mp";
+    static final String SECURE_KEY_PACKAGES = Settings.Secure.SQUARE_SCREEN_COMPAT_PACKAGES;
+    static final String SECURE_KEY_MINI_PROGRAM = Settings.Secure.SQUARE_SCREEN_COMPAT_WECHAT_MP;
 
     // Legacy P26 Settings.Secure keys retained as transparent read fallbacks.
-    private static final String LEGACY_SECURE_KEY_PACKAGES = "p26_screen_compat_packages";
-    private static final String LEGACY_SECURE_KEY_MINI_PROGRAM = "p26_screen_compat_wechat_mp";
+    private static final String LEGACY_SECURE_KEY_PACKAGES =
+            Settings.Secure.LEGACY_P26_SCREEN_COMPAT_PACKAGES;
+    private static final String LEGACY_SECURE_KEY_MINI_PROGRAM =
+            Settings.Secure.LEGACY_P26_SCREEN_COMPAT_WECHAT_MP;
 
     static final String VALUE_DEFAULT = "default";
     static final String VALUE_FOLD_600 = "fold_600";
@@ -93,6 +101,7 @@ final class SquareScreenCompatPolicy {
     private static final int MAX_SAFE_DPI = DisplayMetrics.DENSITY_XXXHIGH;
 
     private static final String COMPAT_APP_PACKAGE = "com.android.squarescreencompat";
+    private static final String KILL_REASON = "squareScreenCompat";
 
     /**
      * Descriptor for an embedded sub-application container (such as WeChat AppBrand Mini Programs)
@@ -121,7 +130,8 @@ final class SquareScreenCompatPolicy {
                 return false;
             }
             final ComponentName comp = ar.mActivityComponent;
-            if (comp != null && startsWithAny(comp.getClassName(), activityClassPrefixes)) {
+            if (comp != null && startsWithAny(
+                    expandClassName(hostPackage, comp.getClassName()), activityClassPrefixes)) {
                 return true;
             }
             if (ar.info != null && ar.info.processName != null
@@ -133,7 +143,8 @@ final class SquareScreenCompatPolicy {
                 if (task != null && task.realActivity != null
                         && hostPackage.equals(task.realActivity.getPackageName())
                         && startsWithAny(
-                                task.realActivity.getClassName(), activityClassPrefixes)) {
+                                expandClassName(hostPackage, task.realActivity.getClassName()),
+                                activityClassPrefixes)) {
                     return true;
                 }
             }
@@ -223,19 +234,39 @@ final class SquareScreenCompatPolicy {
         }
     }
 
+    private static final class ProcessKillTarget {
+        final String processName;
+        final int uid;
+        final int pid;
+
+        ProcessKillTarget(@NonNull String processName, int uid, int pid) {
+            this.processName = processName;
+            this.uid = uid;
+            this.pid = pid;
+        }
+    }
+
     private final ActivityTaskManagerService mService;
     private final Handler mHandler;
 
-    private boolean mEnabled = true;
-    private float mMaxSquareAspectRatio = 1.45f;
-    private int mFoldTargetSwDp = 606;
-    private int mTall23HeightDp = 720;
-    private int mTall169HeightDp = 768;
-    private int mDefaultMiniProgramMode = MODE_TALL_2_3;
-    private Set<String> mExemptPackages = buildBaseExemptSet(null);
+    // Leaf lock protecting mSnapshotsByUser, mProfileParentByUser, and mLoadingUsers.
+    // Never acquire mGlobalLock or UserManager locks while holding mSnapshotsLock.
+    private final Object mSnapshotsLock = new Object();
+    @GuardedBy("mSnapshotsLock")
+    private final SparseArray<Snapshot> mSnapshotsByUser = new SparseArray<>();
+    @GuardedBy("mSnapshotsLock")
+    private final SparseIntArray mProfileParentByUser = new SparseIntArray();
+    @GuardedBy("mSnapshotsLock")
+    private final ArraySet<Integer> mLoadingUsers = new ArraySet<>();
 
-    private volatile Snapshot mSnapshot = new Snapshot(
-            UserHandle.USER_SYSTEM, MODE_TALL_2_3, Collections.emptyMap(), Collections.emptyList());
+    private volatile boolean mEnabled = true;
+    private volatile float mMaxSquareAspectRatio = 1.45f;
+    private volatile int mFoldTargetSwDp = 606;
+    private volatile int mTall23HeightDp = 720;
+    private volatile int mTall169HeightDp = 768;
+    private volatile int mDefaultMiniProgramMode = MODE_TALL_2_3;
+    private volatile Set<String> mExemptPackages = buildBaseExemptSet(null);
+
     private ContentObserver mSettingsObserver;
 
     SquareScreenCompatPolicy(@NonNull ActivityTaskManagerService service,
@@ -252,8 +283,14 @@ final class SquareScreenCompatPolicy {
         final ContentResolver resolver = mService.mContext.getContentResolver();
         mSettingsObserver = new ContentObserver(mHandler) {
             @Override
-            public void onChange(boolean selfChange, @Nullable Uri uri, int flags) {
-                reloadFromSettings(/* applyChanges= */ true);
+            public void onChange(boolean selfChange, @NonNull Collection<Uri> uris, int flags,
+                    @NonNull UserHandle user) {
+                final int changedUserId = user.getIdentifier();
+                if (changedUserId == UserHandle.USER_ALL) {
+                    reloadAllUsers(/* applyChanges= */ true);
+                } else {
+                    reloadForUser(changedUserId, /* applyChanges= */ true);
+                }
             }
         };
         final String[] keys = new String[] {
@@ -269,7 +306,7 @@ final class SquareScreenCompatPolicy {
                     mSettingsObserver,
                     UserHandle.USER_ALL);
         }
-        reloadFromSettings(/* applyChanges= */ false);
+        reloadAllUsers(/* applyChanges= */ false);
     }
 
     private void loadDeviceConfigResources() {
@@ -315,24 +352,98 @@ final class SquareScreenCompatPolicy {
         mHandler.post(() -> reloadForUser(userId, /* applyChanges= */ true));
     }
 
-    private void reloadFromSettings(boolean applyChanges) {
-        reloadForUser(mService.getCurrentUserId(), applyChanges);
+    void onUserRemoved(int userId) {
+        synchronized (mSnapshotsLock) {
+            mSnapshotsByUser.remove(userId);
+            mProfileParentByUser.delete(userId);
+            mLoadingUsers.remove(userId);
+        }
     }
 
-    private void reloadForUser(int userId, boolean applyChanges) {
+    private void refreshProfileParents(@Nullable UserManagerInternal umi, @NonNull int[] userIds) {
+        if (umi == null) {
+            return;
+        }
+        final SparseIntArray mapping = new SparseIntArray(userIds.length);
+        for (int i = 0; i < userIds.length; i++) {
+            final int uid = userIds[i];
+            mapping.put(uid, umi.getProfileParentId(uid));
+        }
+        synchronized (mSnapshotsLock) {
+            for (int i = 0; i < mapping.size(); i++) {
+                mProfileParentByUser.put(mapping.keyAt(i), mapping.valueAt(i));
+            }
+        }
+    }
+
+    private int resolveCachedRuleOwnerUserId(int userId) {
+        synchronized (mSnapshotsLock) {
+            final int idx = mProfileParentByUser.indexOfKey(userId);
+            return idx >= 0 ? mProfileParentByUser.valueAt(idx) : userId;
+        }
+    }
+
+    private void reloadAllUsers(boolean applyChanges) {
+        final UserManagerInternal umi = LocalServices.getService(UserManagerInternal.class);
+        final int[] userIds = umi != null
+                ? umi.getUserIds()
+                : new int[] { mService.getCurrentUserId() };
+        refreshProfileParents(umi, userIds);
+        final ArraySet<Integer> reloadedOwners = new ArraySet<>();
+        for (int i = 0; i < userIds.length; i++) {
+            final int ownerId = umi != null ? umi.getProfileParentId(userIds[i]) : userIds[i];
+            if (reloadedOwners.add(ownerId)) {
+                reloadForUser(ownerId, applyChanges);
+            }
+        }
+    }
+
+    @NonNull
+    private Snapshot getSnapshotForUser(int userId) {
+        final boolean scheduleLoad;
+        final Snapshot fallback;
+        synchronized (mSnapshotsLock) {
+            final int parentIdx = mProfileParentByUser.indexOfKey(userId);
+            final int ownerUserId = parentIdx >= 0
+                    ? mProfileParentByUser.valueAt(parentIdx) : userId;
+            final Snapshot existing = mSnapshotsByUser.get(ownerUserId);
+            if (parentIdx >= 0 && existing != null) {
+                return existing;
+            }
+            scheduleLoad = mLoadingUsers.add(userId);
+            fallback = existing != null
+                    ? existing : mSnapshotsByUser.get(mService.getCurrentUserId());
+        }
+        if (scheduleLoad) {
+            mHandler.post(() -> reloadForUser(userId, /* applyChanges= */ true));
+        }
+        if (fallback != null) {
+            return fallback;
+        }
+        return new Snapshot(
+                userId, mDefaultMiniProgramMode, Collections.emptyMap(), Collections.emptyList());
+    }
+
+    private void reloadForUser(int rawUserId, boolean applyChanges) {
+        final UserManagerInternal umi = LocalServices.getService(UserManagerInternal.class);
+        if (umi != null) {
+            refreshProfileParents(umi, umi.getUserIds());
+        }
+        final int ownerUserId = umi != null ? umi.getProfileParentId(rawUserId) : rawUserId;
+
         final ContentResolver resolver = mService.mContext.getContentResolver();
         String rawPackages = Settings.Secure.getStringForUser(
-                resolver, SECURE_KEY_PACKAGES, userId);
+                resolver, SECURE_KEY_PACKAGES, ownerUserId);
         if (rawPackages == null) {
             rawPackages = Settings.Secure.getStringForUser(
-                    resolver, LEGACY_SECURE_KEY_PACKAGES, userId);
+                    resolver, LEGACY_SECURE_KEY_PACKAGES, ownerUserId);
         }
 
         String rawMiniProgram = Settings.Secure.getStringForUser(
-                resolver, SECURE_KEY_MINI_PROGRAM, userId);
+                resolver, SECURE_KEY_MINI_PROGRAM, ownerUserId);
         if (rawMiniProgram == null) {
             rawMiniProgram = Settings.Secure.getStringForUser(
-                    resolver, LEGACY_SECURE_KEY_MINI_PROGRAM, userId);
+                    resolver, LEGACY_SECURE_KEY_MINI_PROGRAM, ownerUserId);
         }
 
         final int miniProgramMode = TextUtils.isEmpty(rawMiniProgram)
@@ -344,31 +455,45 @@ final class SquareScreenCompatPolicy {
         parsePackagesAndComponentsSpec(
                 rawPackages, mExemptPackages, parsedPackages, parsedComponents);
 
-        final Snapshot oldSnapshot = mSnapshot;
         final Snapshot newSnapshot = new Snapshot(
-                userId,
+                ownerUserId,
                 miniProgramMode,
                 parsedPackages.isEmpty()
                         ? Collections.emptyMap() : Collections.unmodifiableMap(parsedPackages),
                 parsedComponents.isEmpty()
                         ? Collections.emptyList() : Collections.unmodifiableList(parsedComponents));
-        mSnapshot = newSnapshot;
+
+        final Snapshot oldSnapshot;
+        final boolean newlyMappedProfile = (rawUserId != ownerUserId);
+        synchronized (mSnapshotsLock) {
+            mProfileParentByUser.put(rawUserId, ownerUserId);
+            mProfileParentByUser.put(ownerUserId, ownerUserId);
+            oldSnapshot = mSnapshotsByUser.get(ownerUserId);
+            mSnapshotsByUser.put(ownerUserId, newSnapshot);
+            mLoadingUsers.remove(rawUserId);
+            mLoadingUsers.remove(ownerUserId);
+        }
 
         if (!applyChanges) {
             return;
         }
 
-        final boolean miniProgramChanged = oldSnapshot.miniProgramMode != newSnapshot.miniProgramMode;
+        final Snapshot baseline = (oldSnapshot != null && !newlyMappedProfile)
+                ? oldSnapshot
+                : new Snapshot(ownerUserId, mDefaultMiniProgramMode,
+                        Collections.emptyMap(), Collections.emptyList());
+
+        final boolean miniProgramChanged = baseline.miniProgramMode != newSnapshot.miniProgramMode;
         final ArraySet<String> changedPackages = new ArraySet<>();
-        collectDiffPackages(oldSnapshot.packageModes, newSnapshot.packageModes, changedPackages);
+        collectDiffPackages(baseline.packageModes, newSnapshot.packageModes, changedPackages);
         collectDiffComponents(
-                oldSnapshot.componentOverrides, newSnapshot.componentOverrides, changedPackages);
+                baseline.componentOverrides, newSnapshot.componentOverrides, changedPackages);
 
         if (!miniProgramChanged && changedPackages.isEmpty()) {
             return;
         }
 
-        applyLiveRuleUpdates(changedPackages, miniProgramChanged);
+        applyLiveRuleUpdates(ownerUserId, changedPackages, miniProgramChanged);
     }
 
     private static void collectDiffPackages(@NonNull Map<String, Integer> oldMap,
@@ -410,32 +535,60 @@ final class SquareScreenCompatPolicy {
         }
     }
 
-    private void applyLiveRuleUpdates(@NonNull Set<String> changedPackages,
+    private void applyLiveRuleUpdates(int ownerUserId, @NonNull Set<String> changedPackages,
             boolean miniProgramChanged) {
-        final ArrayList<WindowProcessController> processesToKill = new ArrayList<>();
+        final ArrayList<ProcessKillTarget> processesToKill = new ArrayList<>();
         synchronized (mService.mGlobalLock) {
             final ArraySet<WindowProcessController> restartedVisibleProcs = new ArraySet<>();
             mService.mRootWindowContainer.forAllActivities(ar -> {
-                if (ar.packageName == null) {
+                if (resolveCachedRuleOwnerUserId(ar.mUserId) != ownerUserId
+                        || ar.packageName == null) {
                     return;
                 }
-                final boolean matchPkg = changedPackages.contains(ar.packageName);
-                final boolean matchEmbedded = miniProgramChanged && matchesEmbeddedContainer(ar);
-                if (!matchPkg && !matchEmbedded) {
+                final boolean isEmbedded = matchesEmbeddedContainer(ar);
+                final boolean matched = isEmbedded
+                        ? miniProgramChanged
+                        : changedPackages.contains(ar.packageName);
+                if (!matched) {
                     return;
                 }
+
+                // Clear sticky SizeCompatMode overrides (mCompatDisplayInsets & requested
+                // densityDpi) BEFORE recomputing so unresizable/fixed-orientation tasks revert
+                // cleanly to system DPI when switched back to MODE_DEFAULT.
+                resetActivityCompatConfig(ar);
                 ar.recomputeConfiguration();
-                if (ar.app != null && (ar.isVisible() || ar.isVisibleRequested())) {
-                    if (restartedVisibleProcs.add(ar.app)) {
-                        ar.restartProcessIfVisible();
+
+                if (!ar.attachedToProcess() || ar.finishing) {
+                    return;
+                }
+                if (ar.isVisible() || ar.isVisibleRequested()) {
+                    final WindowProcessController proc = ar.app;
+                    if (restartedVisibleProcs.contains(proc)) {
+                        return;
                     }
+                    if (tryRestartVisibleActivityProcess(ar)) {
+                        restartedVisibleProcs.add(proc);
+                    } else {
+                        // Fallback when process-level restart is skipped (e.g. saved-state /
+                        // foreground-service constraints): force an immediate in-place Activity
+                        // configuration relaunch so the new mode still takes effect right away.
+                        ensureActivityConfigUpdated(ar);
+                    }
+                } else {
+                    // Ensure stopped/background activities recreate cleanly on next resume even if
+                    // their host process is kept alive due to a foreground service.
+                    ensureActivityConfigUpdated(ar);
                 }
             });
 
             final SparseArray<WindowProcessController> pidMap = mService.mProcessMap.getPidMap();
             for (int i = pidMap.size() - 1; i >= 0; i--) {
                 final WindowProcessController proc = pidMap.valueAt(i);
-                if (proc == null || proc.mInfo == null || restartedVisibleProcs.contains(proc)) {
+                if (proc == null
+                        || resolveCachedRuleOwnerUserId(proc.mUserId) != ownerUserId
+                        || proc.mInfo == null || proc.mName == null || proc.getPid() <= 0
+                        || restartedVisibleProcs.contains(proc)) {
                     continue;
                 }
                 final String pkg = proc.mInfo.packageName;
@@ -443,19 +596,37 @@ final class SquareScreenCompatPolicy {
                     continue;
                 }
                 final boolean isEmbeddedProc = matchesEmbeddedContainerProcess(proc);
-                final boolean matchEmbedded = miniProgramChanged && isEmbeddedProc;
-                final boolean matchHostPkg = changedPackages.contains(pkg) && !isEmbeddedProc;
-                if (matchEmbedded || matchHostPkg) {
-                    processesToKill.add(proc);
+                final boolean matched = isEmbeddedProc
+                        ? miniProgramChanged
+                        : changedPackages.contains(pkg);
+                if (!matched) {
+                    continue;
                 }
+                // Never kill processes running foreground services (e.g. print spoolers, ongoing
+                // VoIP/WeChat calls, POS peripherals) or active foreground UI; refresh their
+                // Application override configuration in-place if no Activity currently drives it.
+                if (proc.hasForegroundServices()
+                        || proc.hasForegroundActivities()
+                        || proc.getReportedProcState() <= PROCESS_STATE_IMPORTANT_FOREGROUND) {
+                    if (!proc.registeredForActivityConfigChanges()) {
+                        proc.onRequestedOverrideConfigurationChanged(
+                                proc.getRequestedOverrideConfiguration());
+                    }
+                    continue;
+                }
+                processesToKill.add(new ProcessKillTarget(
+                        proc.mName, proc.mUid, proc.getPid()));
             }
         }
 
-        for (int i = 0; i < processesToKill.size(); i++) {
-            final WindowProcessController proc = processesToKill.get(i);
-            Slog.i(TAG, "Killing background process " + proc.mName + " (pid=" + proc.getPid()
-                    + ") to apply updated square screen compat mode");
-            Process.killProcessQuiet(proc.getPid());
+        if (mService.mAmInternal != null) {
+            for (int i = 0; i < processesToKill.size(); i++) {
+                final ProcessKillTarget target = processesToKill.get(i);
+                Slog.i(TAG, "Killing background process " + target.processName
+                        + " (pid=" + target.pid + ", uid=" + target.uid
+                        + ") via AMS to apply updated square screen compat mode");
+                mService.mAmInternal.killProcess(target.processName, target.uid, KILL_REASON);
+            }
         }
     }
 
@@ -484,6 +655,7 @@ final class SquareScreenCompatPolicy {
         final int targetDpi = computeTargetDpi(mode, parentBounds, parentDpi);
 
         if (mode == MODE_FOLD_600) {
+            clearLetterboxBoundsForFullscreenMode(ar, resolvedConfig);
             resolvedConfig.densityDpi = targetDpi;
             return true;
         }
@@ -551,20 +723,10 @@ final class SquareScreenCompatPolicy {
             resolvedConfig.windowConfiguration.setMaxBounds(new Rect(effectiveBounds));
         }
 
-        final boolean useLegacyInsets = shouldUseLegacyInsetsForConfig(ar.info.applicationInfo);
-
         final Rect appBounds = new Rect(effectiveBounds);
         final Rect configBounds = new Rect(effectiveBounds);
-        if (useLegacyInsets) {
-            int rotation = parentConfig.windowConfiguration.getRotation();
-            if (rotation == ROTATION_UNDEFINED) {
-                rotation = dc.getRotation();
-            }
-            final DisplayInfo di = dc.getDisplayInfo();
-            final DisplayPolicy.DecorInsets.Info decor = dc.getDisplayPolicy()
-                    .getDecorInsetsInfo(rotation, di.logicalWidth, di.logicalHeight);
-            appBounds.intersect(decor.mOverrideNonDecorFrame);
-            configBounds.intersect(decor.mOverrideConfigFrame);
+        if (shouldUseLegacyInsetsForActivity(ar)) {
+            intersectLegacyDecorInsets(dc, parentConfig, appBounds, configBounds);
         }
 
         resolvedConfig.windowConfiguration.setAppBounds(appBounds);
@@ -593,9 +755,11 @@ final class SquareScreenCompatPolicy {
     }
 
     /**
-     * Hook called in {@link WindowProcessController#resolveOverrideConfiguration} so SDKs and
-     * mini-program JS runtimes reading {@code ApplicationContext.getResources()} receive
-     * consistent bounds, densityDpi, and smallestScreenWidthDp.
+     * Hook called in {@link WindowProcessController#resolveOverrideConfiguration} ONLY when the
+     * process does not yet have an active {@code mConfigActivityRecord} (e.g. during prewarmed
+     * {@code Application.onCreate()}). Once an Activity attaches, {@link WindowProcessController}
+     * inherits that Activity's exact resolved configuration automatically, keeping landscape video
+     * and multi-window DPIs 100% consistent between {@code Application} and {@code Activity}.
      */
     void applyToProcessIfNeeded(@NonNull WindowProcessController wpc,
             @NonNull Configuration parentConfig, @NonNull Configuration resolvedConfig) {
@@ -634,11 +798,17 @@ final class SquareScreenCompatPolicy {
             resolvedConfig.windowConfiguration.setBounds(targetBounds);
         }
 
-        resolvedConfig.windowConfiguration.setMaxBounds(targetBounds);
-        resolvedConfig.windowConfiguration.setAppBounds(targetBounds);
+        final Rect appBounds = new Rect(targetBounds);
+        final Rect configBounds = new Rect(targetBounds);
+        if (wpc.mInfo != null && shouldUseLegacyInsetsForConfig(wpc.mInfo)) {
+            intersectLegacyDecorInsets(dc, parentConfig, appBounds, configBounds);
+        }
+
+        resolvedConfig.windowConfiguration.setMaxBounds(new Rect(targetBounds));
+        resolvedConfig.windowConfiguration.setAppBounds(appBounds);
         resolvedConfig.densityDpi = targetDpi;
-        resolvedConfig.screenWidthDp = Math.max(1, (int) (targetBounds.width() / density + 0.5f));
-        resolvedConfig.screenHeightDp = Math.max(1, (int) (targetBounds.height() / density + 0.5f));
+        resolvedConfig.screenWidthDp = Math.max(1, (int) (configBounds.width() / density + 0.5f));
+        resolvedConfig.screenHeightDp = Math.max(1, (int) (configBounds.height() / density + 0.5f));
         resolvedConfig.smallestScreenWidthDp = Math.max(1, (int) (
                 Math.min(targetBounds.width(), targetBounds.height()) / density + 0.5f));
         resolvedConfig.compatScreenWidthDp = resolvedConfig.screenWidthDp;
@@ -658,6 +828,66 @@ final class SquareScreenCompatPolicy {
                     Configuration.resetScreenLayout(parentConfig.screenLayout),
                     resolvedConfig.screenWidthDp, resolvedConfig.screenHeightDp);
         }
+    }
+
+    /**
+     * Suppresses AOSP {@code SizeCompatMode} ({@code AppCompatDisplayInsets} /
+     * {@code CompatDisplayInsets}) while {@code ar} is actively managed by a non-default
+     * {@link SquareScreenCompatPolicy} mode so WM Shell does not display a floating Size-Compat
+     * restart button over unresizable portrait apps/games or lock stale parent bounds.
+     */
+    boolean shouldSuppressSizeCompat(@NonNull ActivityRecord ar) {
+        if (!mEnabled) {
+            return false;
+        }
+        DisplayContent dc = getDisplayContent(ar);
+        if (dc == null && mService.mWindowManager != null) {
+            dc = mService.mWindowManager.getDefaultDisplayContentLocked();
+        }
+        final Configuration parentConfig = ar.getParent() != null
+                ? ar.getParent().getConfiguration()
+                : (dc != null ? dc.getConfiguration() : null);
+        if (parentConfig == null) {
+            return false;
+        }
+        final int mode = resolveModeForActivity(ar, parentConfig);
+        if (mode == MODE_DEFAULT) {
+            return false;
+        }
+        if (mode != MODE_FOLD_600
+                && ar.getRequestedConfigurationOrientation() == ORIENTATION_LANDSCAPE) {
+            return false;
+        }
+        final Rect parentBounds = parentConfig.windowConfiguration.getBounds();
+        return !parentBounds.isEmpty() && isEligibleNearSquareDisplay(dc, parentBounds);
+    }
+
+    /**
+     * Returns {@code true} when {@code ar} is actively pillarboxed in {@link #MODE_TALL_2_3} or
+     * {@link #MODE_TALL_16_9} on a square or near-square display, enabling double-tap horizontal
+     * reachability even on early Android 14 BSPs whose {@code LetterboxUiController} checked
+     * {@code parentConfiguration.orientation == ORIENTATION_LANDSCAPE}.
+     */
+    boolean isHorizontallyPillarboxed(@NonNull ActivityRecord ar,
+            @NonNull Configuration parentConfig) {
+        if (!mEnabled) {
+            return false;
+        }
+        final int mode = resolveModeForActivity(ar, parentConfig);
+        if (mode != MODE_TALL_2_3 && mode != MODE_TALL_16_9) {
+            return false;
+        }
+        if (ar.getRequestedConfigurationOrientation() == ORIENTATION_LANDSCAPE) {
+            return false;
+        }
+        final DisplayContent dc = getDisplayContent(ar);
+        final Rect parentBounds = parentConfig.windowConfiguration.getBounds();
+        if (dc == null || parentBounds.isEmpty()
+                || !isEligibleNearSquareDisplay(dc, parentBounds)) {
+            return false;
+        }
+        final Rect activityBounds = ar.getScreenResolvedBounds();
+        return !activityBounds.isEmpty() && parentBounds.width() > activityBounds.width();
     }
 
     private int computeTargetDpi(int mode, @NonNull Rect parentBounds, int parentDpi) {
@@ -733,7 +963,7 @@ final class SquareScreenCompatPolicy {
             return MODE_DEFAULT;
         }
 
-        final Snapshot snapshot = mSnapshot;
+        final Snapshot snapshot = getSnapshotForUser(ar.mUserId);
         final List<ComponentPrefixOverride> compRules = snapshot.componentOverrides;
         for (int i = 0; i < compRules.size(); i++) {
             final ComponentPrefixOverride rule = compRules.get(i);
@@ -741,7 +971,10 @@ final class SquareScreenCompatPolicy {
                 return rule.mode;
             }
         }
-        if (matchesEmbeddedContainer(ar) && snapshot.miniProgramMode != MODE_DEFAULT) {
+        // Embedded containers (e.g. WeChat Mini Programs) are strictly independent from the host
+        // app: selecting MODE_DEFAULT ("System default 1:1") always yields true 1:1 fullscreen
+        // rather than inheriting the host package's override.
+        if (matchesEmbeddedContainer(ar)) {
             return snapshot.miniProgramMode;
         }
         return snapshot.packageModes.getOrDefault(pkg, MODE_DEFAULT);
@@ -757,8 +990,8 @@ final class SquareScreenCompatPolicy {
                 || mExemptPackages.contains(pkg)) {
             return MODE_DEFAULT;
         }
-        final Snapshot snapshot = mSnapshot;
-        if (matchesEmbeddedContainerProcess(wpc) && snapshot.miniProgramMode != MODE_DEFAULT) {
+        final Snapshot snapshot = getSnapshotForUser(wpc.mUserId);
+        if (matchesEmbeddedContainerProcess(wpc)) {
             return snapshot.miniProgramMode;
         }
         return snapshot.packageModes.getOrDefault(pkg, MODE_DEFAULT);
@@ -871,7 +1104,8 @@ final class SquareScreenCompatPolicy {
     }
 
     void dump(@NonNull PrintWriter pw, @NonNull String prefix) {
-        final Snapshot s = mSnapshot;
+        final int currentUserId = mService.getCurrentUserId();
+        final Snapshot s = getSnapshotForUser(currentUserId);
         pw.println(prefix + "SquareScreenCompatPolicy (enabled=" + mEnabled
                 + ", maxRatio=" + mMaxSquareAspectRatio
                 + ", foldSwDp=" + mFoldTargetSwDp
@@ -892,12 +1126,85 @@ final class SquareScreenCompatPolicy {
     // =========================================================================================
 
     /**
-     * Synchronizes aspect-ratio letterbox inner bounds on {@link ActivityRecord} so pure-black
-     * pillarbox surfaces and double-tap horizontal reachability track the overridden viewport.
+     * Clears cached SizeCompatMode display insets and sticky {@code requestedOverrideConfiguration}
+     * fields (such as {@code densityDpi} written by {@code updateAppCompatDisplayInsets()}).
      *
-     * <p>Android 14 AOSP backport note: {@code mAppCompatController} was extracted in Android 15.
-     * On Android 14 AOSP, replace the body with {@code ar.setLetterboxBoundsForAspectRatio(bounds)}
-     * (or assign package-private {@code ar.mLetterboxBoundsForAspectRatio = bounds}).
+     * <p>Android 14 AOSP backport note: replace with {@code ar.clearSizeCompatMode();}.
+     */
+    private static void resetActivityCompatConfig(@NonNull ActivityRecord ar) {
+        ar.resetCompatConfiguration();
+    }
+
+    /**
+     * Attempts a visible process restart and returns {@code true} only if {@code ar} actually
+     * transitioned into {@link ActivityRecord.State#RESTARTING_PROCESS}.
+     *
+     * <p>Android 14 AOSP backport note: guard with {@code !ar.hasSavedState()} before calling
+     * {@code ar.restartProcessIfVisible()} because Android 14's {@code if (!mVisibleRequested ||
+     * mHaveState)} path sets {@code RESTARTING_PROCESS} and then aborts without restarting when
+     * {@code procState <= PROCESS_STATE_IMPORTANT_FOREGROUND}.
+     */
+    private static boolean tryRestartVisibleActivityProcess(@NonNull ActivityRecord ar) {
+        if (!ar.isVisibleRequested() || ar.finishing || !ar.attachedToProcess()
+                || ar.app.hasForegroundServices()) {
+            return false;
+        }
+        ar.restartProcessIfVisible();
+        return ar.isState(ActivityRecord.State.RESTARTING_PROCESS);
+    }
+
+    /**
+     * Forces {@code ar} to re-evaluate and relaunch with its updated override configuration even
+     * when its host process is not killed.
+     *
+     * <p>Android 14 AOSP backport note: dispatch dynamically to 1-arg (QPR3) or 3-arg (r1..QPR1)
+     * {@code ActivityRecord.ensureActivityConfiguration}.
+     */
+    private static void ensureActivityConfigUpdated(@NonNull ActivityRecord ar) {
+        ar.ensureActivityConfiguration(true /* ignoreVisibility */);
+    }
+
+    /**
+     * Intersects {@code outAppBounds} and {@code outConfigBounds} with legacy system-bar decor
+     * frames using dimensions aligned with {@code rotation}.
+     *
+     * <p>Android 14 AOSP backport note: use {@code decor.mNonDecorFrame} and
+     * {@code decor.mConfigFrame}.
+     */
+    private static void intersectLegacyDecorInsets(@NonNull DisplayContent dc,
+            @NonNull Configuration parentConfig, @NonNull Rect outAppBounds,
+            @NonNull Rect outConfigBounds) {
+        int rotation = parentConfig.windowConfiguration.getRotation();
+        if (rotation == ROTATION_UNDEFINED) {
+            rotation = dc.getRotation();
+        }
+        final boolean rotated = (rotation == ROTATION_90 || rotation == ROTATION_270);
+        final int dw = rotated ? dc.mBaseDisplayHeight : dc.mBaseDisplayWidth;
+        final int dh = rotated ? dc.mBaseDisplayWidth : dc.mBaseDisplayHeight;
+        final DisplayPolicy.DecorInsets.Info decor = dc.getDisplayPolicy()
+                .getDecorInsetsInfo(rotation, dw, dh);
+        outAppBounds.intersect(decor.mOverrideNonDecorFrame);
+        outConfigBounds.intersect(decor.mOverrideConfigFrame);
+    }
+
+    /**
+     * Clears any manifest aspect-ratio letterbox bounds already computed earlier in
+     * {@code ActivityRecord#resolveOverrideConfiguration} so {@link #MODE_FOLD_600} always renders
+     * true fullscreen without black bars.
+     *
+     * <p>Android 14 AOSP backport note: call {@code ar.clearSquareCompatLetterbox();}.
+     */
+    private static void clearLetterboxBoundsForFullscreenMode(@NonNull ActivityRecord ar,
+            @NonNull Configuration resolvedConfig) {
+        resolvedConfig.windowConfiguration.setBounds(null);
+        resolvedConfig.windowConfiguration.setAppBounds(null);
+        ar.mAppCompatController.getAspectRatioPolicy().reset();
+    }
+
+    /**
+     * Synchronizes aspect-ratio letterbox inner bounds on {@link ActivityRecord}.
+     *
+     * <p>Android 14 AOSP backport note: replace with {@code ar.markSquareCompatLetterboxed();}.
      */
     private static void notifyLetterboxBoundsForAspectRatio(@NonNull ActivityRecord ar,
             @NonNull Rect bounds) {
@@ -905,12 +1212,20 @@ final class SquareScreenCompatPolicy {
     }
 
     /**
+     * Returns whether {@code ar} should subtract legacy non-decor / system-bar insets from
+     * {@code appBounds} and {@code screenWidthDp}/{@code screenHeightDp}.
+     *
+     * <p>Android 14 AOSP backport note: {@code return true;}.
+     */
+    private static boolean shouldUseLegacyInsetsForActivity(@NonNull ActivityRecord ar) {
+        return ar.mOptOutEdgeToEdge || shouldUseLegacyInsetsForConfig(ar.info.applicationInfo);
+    }
+
+    /**
      * Returns whether {@code screenWidthDp}/{@code screenHeightDp} should subtract non-decor /
      * system-bar insets.
      *
-     * <p>Android 14 AOSP backport note: {@code INSETS_DECOUPLED_CONFIGURATION_ENFORCED} was added
-     * in Android 15 (API 35). On Android 14 AOSP, remove those two static imports and simply
-     * {@code return true;}.
+     * <p>Android 14 AOSP backport note: remove API 35 static imports and {@code return true;}.
      */
     private static boolean shouldUseLegacyInsetsForConfig(@NonNull ApplicationInfo appInfo) {
         return !appInfo.isChangeEnabled(INSETS_DECOUPLED_CONFIGURATION_ENFORCED)
