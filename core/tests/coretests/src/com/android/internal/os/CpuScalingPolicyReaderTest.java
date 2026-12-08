@@ -47,8 +47,8 @@ public class CpuScalingPolicyReaderTest {
         File policy5 = new File(testDir, "policy5");
         FileUtils.createDir(policy5);
         FileUtils.stringToFile(new File(policy5, "related_cpus"), "3 6\n");
-        FileUtils.stringToFile(new File(policy5, "scaling_available_frequencies"), "1234 5678\n");
-        FileUtils.stringToFile(new File(policy5, "scaling_boost_frequencies"), "9998 9999\n");
+        FileUtils.stringToFile(new File(policy5, "scaling_available_frequencies"), "5678 1234\n");
+        FileUtils.stringToFile(new File(policy5, "scaling_boost_frequencies"), "9999 9998\n");
 
         File policy7 = new File(testDir, "policy7");
         FileUtils.createDir(policy7);

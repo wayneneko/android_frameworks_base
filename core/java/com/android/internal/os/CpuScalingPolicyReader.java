@@ -100,6 +100,11 @@ public class CpuScalingPolicyReader {
                         if (freqs.length == 0) {
                             freqs = new int[]{0};  // Unknown frequency
                         }
+                    } else {
+                        // Keep step indices aligned with libtimeinstate (cputimeinstate.cpp),
+                        // which always sorts scaling_available_frequencies + boost ascending,
+                        // even on drivers (e.g. mtk-cpufreq-hw) that expose frequencies descending.
+                        Arrays.sort(freqs);
                     }
                     int policy = Integer.parseInt(matcher.group(1));
                     cpusByPolicy.put(policy, relatedCpus);
