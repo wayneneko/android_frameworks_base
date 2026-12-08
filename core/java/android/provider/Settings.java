@@ -14318,6 +14318,36 @@ public final class Settings {
         public static final String IS_WALLET_SERVICE_AVAILABLE = "is_wallet_service_available";
 
         /**
+         * Semicolon-delimited per-package and per-component square screen compatibility rules.
+         * Restricted to system_server and platform-signed system apps (not {@code @Readable}).
+         * @hide
+         */
+        public static final String SQUARE_SCREEN_COMPAT_PACKAGES =
+                "square_screen_compat_packages";
+
+        /**
+         * Default square screen compatibility mode for embedded WeChat Mini Program containers.
+         * Restricted to system_server and platform-signed system apps (not {@code @Readable}).
+         * @hide
+         */
+        public static final String SQUARE_SCREEN_COMPAT_WECHAT_MP =
+                "square_screen_compat_wechat_mp";
+
+        /**
+         * Legacy per-package square screen compatibility setting key (read-fallback only).
+         * @hide
+         */
+        public static final String LEGACY_P26_SCREEN_COMPAT_PACKAGES =
+                "p26_screen_compat_packages";
+
+        /**
+         * Legacy WeChat Mini Program square screen compatibility setting key (read-fallback only).
+         * @hide
+         */
+        public static final String LEGACY_P26_SCREEN_COMPAT_WECHAT_MP =
+                "p26_screen_compat_wechat_mp";
+
+        /**
          * Whether to show led light animation on incoming call from favorite contact.
          *
          * <p>Type: int (0 for false, 1 for true)

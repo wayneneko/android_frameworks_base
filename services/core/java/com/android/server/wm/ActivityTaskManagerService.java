@@ -7997,6 +7997,9 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
 
         @Override
         public void removeUser(int userId) {
+            if (mSquareScreenCompatPolicy != null) {
+                mSquareScreenCompatPolicy.onUserRemoved(userId);
+            }
             synchronized (mGlobalLock) {
                 mRootWindowContainer.removeUser(userId);
                 mPackageConfigPersister.removeUser(userId);
