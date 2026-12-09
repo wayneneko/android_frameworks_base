@@ -39,6 +39,8 @@ object MagneticDividerUtils {
      * and haptic will take place at this distance.
      */
     @VisibleForTesting val DEFAULT_MAGNETIC_ATTACH_THRESHOLD = 56.dp
+    /** Compact magnetic attach threshold on square screens to unlock linear 1:1 free hover. */
+    @VisibleForTesting val SQUARE_MAGNETIC_ATTACH_THRESHOLD = 20.dp
     /** The minimum spacing between snap zones, to prevent overlap on smaller displays. */
     private val MINIMUM_SPACE_BETWEEN_SNAP_ZONES = 4.dp
     /** The stiffness of the magnetic snap effect. */
@@ -63,13 +65,24 @@ object MagneticDividerUtils {
      */
     @JvmStatic
     fun generateMotionSpec(targets: List<SnapTarget>, resources: Resources): MotionSpec {
+        val squareEnhancementsEnabled =
+            resources.getBoolean(
+                com.android.internal.R.bool.config_squareSplitEnhancementsEnabled
+            )
         return with(standardViewMotionBuilderContext(resources.displayMetrics.density)) {
-            generateMotionSpec(targets)
+            generateMotionSpec(targets, squareEnhancementsEnabled)
         }
     }
 
     /** Create a MotionSpec that has "snap zones" for each of the SnapTargets provided. */
-    fun MotionBuilderContext.generateMotionSpec(targets: List<SnapTarget>): MotionSpec {
+    fun MotionBuilderContext.generateMotionSpec(targets: List<SnapTarget>): MotionSpec =
+        generateMotionSpec(targets, squareEnhancementsEnabled = false)
+
+    /** Create a MotionSpec that has "snap zones" for each of the SnapTargets provided. */
+    fun MotionBuilderContext.generateMotionSpec(
+        targets: List<SnapTarget>,
+        squareEnhancementsEnabled: Boolean,
+    ): MotionSpec {
         // First, get the position of the left-most (or top-most) dismiss point.
         val topLeftDismissTarget = targets.first()
         val topLeftDismissPosition = topLeftDismissTarget.position.toFloat()
@@ -96,9 +109,12 @@ object MagneticDividerUtils {
                         .reduce { minSoFar, currentDiff -> kotlin.math.min(minSoFar, currentDiff) }
                 val availableSpaceForSnapZone =
                     (smallestSpanBetweenTargets - MINIMUM_SPACE_BETWEEN_SNAP_ZONES.toPx()) / 2f
+                val attachThreshold =
+                    if (squareEnhancementsEnabled) SQUARE_MAGNETIC_ATTACH_THRESHOLD
+                    else DEFAULT_MAGNETIC_ATTACH_THRESHOLD
                 val snapThreshold =
                     kotlin.math.min(
-                        DEFAULT_MAGNETIC_ATTACH_THRESHOLD.toPx(),
+                        attachThreshold.toPx(),
                         availableSpaceForSnapZone,
                     )
 

@@ -19,23 +19,53 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
+import android.annotation.DrawableRes
+import android.annotation.StringRes
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Rect
 import android.view.Gravity
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import com.android.internal.annotations.VisibleForTesting
 import com.android.internal.protolog.ProtoLog
 import com.android.wm.shell.R
 import com.android.wm.shell.common.split.DividerSnapAlgorithm.SnapTarget
 import com.android.wm.shell.protolog.ShellProtoLogGroup
+import kotlin.math.abs
 
-/** A popup menu containing accessibility buttons that allow resizing the split screen. */
+/** A popup menu containing accessibility and quick-action buttons for split screen. */
 class DividerResizeMenu(context: Context) : FrameLayout(context) {
     @VisibleForTesting val prevButton: ImageView = ImageView(context)
 
     @VisibleForTesting val nextButton: ImageView = ImageView(context)
+
+    @VisibleForTesting val capsuleContainer: LinearLayout = LinearLayout(context)
+
+    @VisibleForTesting val orientationButton: ImageView = ImageView(context)
+
+    @VisibleForTesting val swapButton: ImageView = ImageView(context)
+
+    @VisibleForTesting val thirdActionButton: ImageView = ImageView(context)
+
+    @VisibleForTesting val fourthActionButton: ImageView = ImageView(context)
+
+    private val mCapsuleButtons: List<ImageView> =
+        listOf(orientationButton, swapButton, thirdActionButton, fourthActionButton)
+
+    private data class CapsuleButtonState(
+        @DrawableRes val iconRes: Int,
+        @StringRes val descriptionRes: Int,
+        val isActive: Boolean,
+        val uiMode: Int,
+    )
+
+    private val mCapsuleButtonStates = arrayOfNulls<CapsuleButtonState>(CAPSULE_BUTTON_COUNT)
+    private var mConfiguredCapsuleLeftRight: Boolean? = null
+    private var mConfiguredCapsuleUiMode: Int = 0
 
     /** @return `true` if the menu is currently visible or animating in. */
     var isShowing: Boolean = false
@@ -45,7 +75,16 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
     private val mTempRect = Rect()
     private var mButtonSize = 0
     private var mButtonGap = 0
+    private var mCapsuleThickness = 0
+    private var mCapsuleMainPadding = 0
+    private var mCapsuleCrossPadding = 0
+    private var mCapsuleButtonSize = 0
+    private var mCapsuleButtonIconPadding = 0
+    private var mCapsuleButtonGap = 0
+    private var mSnapTolerancePx = 0
     private var mVisibilityCallback: (() -> Unit)? = null
+    private var mCurrentAnimator: AnimatorSet? = null
+    private var mIsHiding = false
     private val mHideRunnable = Runnable { hide() }
 
     init {
@@ -53,11 +92,45 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
         setupButton(nextButton)
         addView(prevButton)
         addView(nextButton)
+
+        setupCapsule()
+        addView(
+            capsuleContainer,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+        )
+
         clipChildren = false
         clipToPadding = false
 
         prevButton.setOnClickListener { snapToPrev() }
         nextButton.setOnClickListener { snapToNext() }
+        orientationButton.setOnClickListener { onOrientationButtonClicked() }
+        swapButton.setOnClickListener { onSwapButtonClicked() }
+        thirdActionButton.setOnClickListener { onThirdActionButtonClicked() }
+        fourthActionButton.setOnClickListener { onFourthActionButtonClicked() }
+    }
+
+    private fun setupCapsule() {
+        capsuleContainer.setBackgroundResource(R.drawable.square_split_capsule_background)
+        capsuleContainer.outlineProvider = ViewOutlineProvider.BACKGROUND
+        capsuleContainer.clipToOutline = false
+        capsuleContainer.clipChildren = false
+        capsuleContainer.clipToPadding = false
+        capsuleContainer.layoutDirection = LAYOUT_DIRECTION_LTR
+        // Consume taps on the 4dp gaps/padding inside the capsule so they neither dismiss the pill
+        // via DividerView's DoubleTapListener nor leak touches through to underlying apps.
+        capsuleContainer.isClickable = true
+        capsuleContainer.isSoundEffectsEnabled = false
+        capsuleContainer.setOnClickListener { resetHideTimer() }
+        capsuleContainer.visibility = GONE
+        capsuleContainer.alpha = 0f
+
+        for (button in mCapsuleButtons) {
+            button.scaleType = ImageView.ScaleType.FIT_CENTER
+            button.isFocusable = true
+            button.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+            capsuleContainer.addView(button, LinearLayout.LayoutParams(0, 0))
+        }
     }
 
     /**
@@ -72,7 +145,40 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
         mButtonGap = resources.getDimensionPixelSize(R.dimen.split_divider_button_margin)
         updateButtonSize(prevButton)
         updateButtonSize(nextButton)
+
+        mCapsuleThickness = resources.getDimensionPixelSize(R.dimen.square_split_capsule_thickness)
+        mCapsuleMainPadding =
+            resources.getDimensionPixelSize(R.dimen.square_split_capsule_main_padding)
+        mCapsuleCrossPadding =
+            resources.getDimensionPixelSize(R.dimen.square_split_capsule_cross_padding)
+        mCapsuleButtonSize =
+            resources.getDimensionPixelSize(R.dimen.square_split_capsule_button_size)
+        mCapsuleButtonIconPadding =
+            resources.getDimensionPixelSize(R.dimen.square_split_capsule_button_icon_padding)
+        mCapsuleButtonGap = resources.getDimensionPixelSize(R.dimen.square_split_capsule_button_gap)
+        mSnapTolerancePx = resources.getDimensionPixelSize(R.dimen.square_split_snap_match_tolerance)
+        capsuleContainer.elevation =
+            resources.getDimensionPixelSize(R.dimen.square_split_capsule_elevation).toFloat()
+
+        for (button in mCapsuleButtons) {
+            button.setPadding(
+                mCapsuleButtonIconPadding,
+                mCapsuleButtonIconPadding,
+                mCapsuleButtonIconPadding,
+                mCapsuleButtonIconPadding,
+            )
+        }
+
+        mConfiguredCapsuleLeftRight = null
+        mConfiguredCapsuleUiMode = 0
+        mCapsuleButtonStates.fill(null)
+        if (splitLayout?.isSquareSplitEnhancementsEnabled() == true) {
+            ensureSquareCapsuleLayout(splitLayout.isLeftRightSplit)
+        }
     }
+
+    private fun isSquareCapsuleEnabled(): Boolean =
+        mSplitLayout?.isSquareSplitEnhancementsEnabled() == true
 
     private fun setupButton(button: ImageView) {
         button.scaleType = ImageView.ScaleType.FIT_CENTER
@@ -98,58 +204,123 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
 
     /** Updates button positions and fades in the resize menu buttons. */
     fun show() {
-        if (isShowing) {
+        if (isShowing && !mIsHiding) {
             resetHideTimer()
             return
         }
+        val wasHiding = mIsHiding
+        mCurrentAnimator?.cancel()
+        mCurrentAnimator = null
+        mIsHiding = false
+
         ProtoLog.d(ShellProtoLogGroup.WM_SHELL_SPLIT_SCREEN, "Showing DividerResizeMenu")
+        val useCapsule = isSquareCapsuleEnabled()
         updateButtons()
 
         val set = AnimatorSet()
-        set.playTogether(
-            ObjectAnimator.ofFloat(prevButton, ALPHA, 1f),
-            ObjectAnimator.ofFloat(nextButton, ALPHA, 1f),
-        )
+        isShowing = true
+        if (useCapsule) {
+            prevButton.visibility = GONE
+            nextButton.visibility = GONE
+            val startAlpha = if (wasHiding) capsuleContainer.alpha else 0f
+            capsuleContainer.alpha = startAlpha
+            capsuleContainer.visibility = VISIBLE
+            set.playTogether(ObjectAnimator.ofFloat(capsuleContainer, ALPHA, startAlpha, 1f))
+        } else {
+            capsuleContainer.visibility = GONE
+            val prevStartAlpha = if (wasHiding) prevButton.alpha else 0f
+            val nextStartAlpha = if (wasHiding) nextButton.alpha else 0f
+            prevButton.alpha = prevStartAlpha
+            nextButton.alpha = nextStartAlpha
+            prevButton.visibility = VISIBLE
+            nextButton.visibility = VISIBLE
+            set.playTogether(
+                ObjectAnimator.ofFloat(prevButton, ALPHA, prevStartAlpha, 1f),
+                ObjectAnimator.ofFloat(nextButton, ALPHA, nextStartAlpha, 1f),
+            )
+        }
+        mVisibilityCallback?.invoke()
+        resetHideTimer()
         set.setDuration(TOUCH_ANIMATION_DURATION)
         set.addListener(
             object : AnimatorListenerAdapter() {
-                override fun onAnimationStart(animation: Animator) {
-                    isShowing = true
-                    prevButton.visibility = VISIBLE
-                    nextButton.visibility = VISIBLE
-                    prevButton.alpha = 0f
-                    nextButton.alpha = 0f
-                    mVisibilityCallback?.invoke()
-                    resetHideTimer()
+                override fun onAnimationEnd(animation: Animator) {
+                    if (mCurrentAnimator === set) {
+                        mCurrentAnimator = null
+                    }
                 }
             }
         )
+        mCurrentAnimator = set
         set.start()
     }
 
     /** Fades out the resize menu buttons. */
     fun hide() {
-        if (!isShowing) return
+        if (!isShowing || mIsHiding) return
         removeCallbacks(mHideRunnable)
+        mCurrentAnimator?.cancel()
+        mCurrentAnimator = null
+        mIsHiding = true
         ProtoLog.d(ShellProtoLogGroup.WM_SHELL_SPLIT_SCREEN, "Hiding DividerResizeMenu")
 
+        val useCapsule = capsuleContainer.visibility == VISIBLE
         val set = AnimatorSet()
-        set.playTogether(
-            ObjectAnimator.ofFloat(prevButton, ALPHA, 0f),
-            ObjectAnimator.ofFloat(nextButton, ALPHA, 0f),
-        )
+        if (useCapsule) {
+            set.playTogether(
+                ObjectAnimator.ofFloat(capsuleContainer, ALPHA, capsuleContainer.alpha, 0f)
+            )
+        } else {
+            set.playTogether(
+                ObjectAnimator.ofFloat(prevButton, ALPHA, prevButton.alpha, 0f),
+                ObjectAnimator.ofFloat(nextButton, ALPHA, nextButton.alpha, 0f),
+            )
+        }
         set.setDuration(TOUCH_ANIMATION_DURATION)
         set.addListener(
             object : AnimatorListenerAdapter() {
+                private var mCancelled = false
+
+                override fun onAnimationCancel(animation: Animator) {
+                    mCancelled = true
+                }
+
                 override fun onAnimationEnd(animation: Animator) {
-                    prevButton.visibility = GONE
-                    nextButton.visibility = GONE
-                    isShowing = false
-                    mVisibilityCallback?.invoke()
+                    if (mCurrentAnimator === set) {
+                        mCurrentAnimator = null
+                    }
+                    mIsHiding = false
+                    if (!mCancelled) {
+                        capsuleContainer.visibility = GONE
+                        prevButton.visibility = GONE
+                        nextButton.visibility = GONE
+                        isShowing = false
+                        mVisibilityCallback?.invoke()
+                    }
                 }
             }
         )
+        mCurrentAnimator = set
         set.start()
+    }
+
+    /** Immediately hides and resets the menu without waiting for fade-out animation. */
+    fun hideImmediate() {
+        removeCallbacks(mHideRunnable)
+        val wasShowing = isShowing || mCurrentAnimator != null
+        mCurrentAnimator?.cancel()
+        mCurrentAnimator = null
+        mIsHiding = false
+        isShowing = false
+        capsuleContainer.visibility = GONE
+        capsuleContainer.alpha = 0f
+        prevButton.visibility = GONE
+        prevButton.alpha = 0f
+        nextButton.visibility = GONE
+        nextButton.alpha = 0f
+        if (wasShowing && isAttachedToWindow) {
+            mVisibilityCallback?.invoke()
+        }
     }
 
     /**
@@ -157,7 +328,12 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
      */
     fun updateButtons() {
         val layout = mSplitLayout ?: return
+        if (layout.isSquareSplitEnhancementsEnabled()) {
+            updateSquareCapsuleButtons(layout)
+            return
+        }
         resetHideTimer()
+
         val isLeftRightSplit = layout.isLeftRightSplit
         val position = layout.dividerPosition
         val snapAlgorithm = layout.mDividerSnapAlgorithm
@@ -191,6 +367,295 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
             prevButton.translationY = -handleHeight / 2f - mButtonSize / 2f - mButtonGap
             nextButton.translationX = 0f
             nextButton.translationY = handleHeight / 2f + mButtonSize / 2f + mButtonGap
+        }
+    }
+
+    private fun ensureSquareCapsuleLayout(isLeftRightSplit: Boolean) {
+        val currentUiMode = resources.configuration.uiMode
+        if (mConfiguredCapsuleUiMode != currentUiMode && !isInLayout) {
+            mConfiguredCapsuleUiMode = currentUiMode
+            capsuleContainer.setBackgroundResource(R.drawable.square_split_capsule_background)
+        }
+        if (mConfiguredCapsuleLeftRight == isLeftRightSplit) {
+            return
+        }
+        mConfiguredCapsuleLeftRight = isLeftRightSplit
+
+        val containerLp = capsuleContainer.layoutParams as LayoutParams
+        containerLp.gravity = Gravity.CENTER
+        if (isLeftRightSplit) {
+            capsuleContainer.orientation = LinearLayout.VERTICAL
+            containerLp.width = mCapsuleThickness
+            containerLp.height = LayoutParams.WRAP_CONTENT
+            capsuleContainer.setPadding(
+                mCapsuleCrossPadding,
+                mCapsuleMainPadding,
+                mCapsuleCrossPadding,
+                mCapsuleMainPadding,
+            )
+            for ((index, button) in mCapsuleButtons.withIndex()) {
+                val lp = button.layoutParams as LinearLayout.LayoutParams
+                lp.width = mCapsuleButtonSize
+                lp.height = mCapsuleButtonSize
+                lp.gravity = Gravity.CENTER_HORIZONTAL
+                lp.setMargins(0, if (index == 0) 0 else mCapsuleButtonGap, 0, 0)
+                button.layoutParams = lp
+            }
+        } else {
+            capsuleContainer.orientation = LinearLayout.HORIZONTAL
+            containerLp.width = LayoutParams.WRAP_CONTENT
+            containerLp.height = mCapsuleThickness
+            capsuleContainer.setPadding(
+                mCapsuleMainPadding,
+                mCapsuleCrossPadding,
+                mCapsuleMainPadding,
+                mCapsuleCrossPadding,
+            )
+            for ((index, button) in mCapsuleButtons.withIndex()) {
+                val lp = button.layoutParams as LinearLayout.LayoutParams
+                lp.width = mCapsuleButtonSize
+                lp.height = mCapsuleButtonSize
+                lp.gravity = Gravity.CENTER_VERTICAL
+                lp.setMargins(if (index == 0) 0 else mCapsuleButtonGap, 0, 0, 0)
+                button.layoutParams = lp
+            }
+        }
+        capsuleContainer.layoutParams = containerLp
+    }
+
+    private fun updateSquareCapsuleButtons(layout: SplitLayout) {
+        val isLeftRightSplit = layout.isLeftRightSplit
+        ensureSquareCapsuleLayout(isLeftRightSplit)
+
+        val position = layout.dividerPosition
+        val snapAlgorithm = layout.mDividerSnapAlgorithm
+        val middleTarget = snapAlgorithm?.middleTarget
+        val secondLastTarget = snapAlgorithm?.secondLastSplitTarget ?: middleTarget
+        val secondTarget = snapAlgorithm?.secondSplitTarget ?: middleTarget
+
+        if (isLeftRightSplit) {
+            configureCapsuleButton(
+                index = 0,
+                button = orientationButton,
+                iconRes = R.drawable.ic_square_split_to_top_bottom,
+                descriptionRes = R.string.square_split_action_switch_to_top_bottom,
+                isActive = false,
+            )
+            configureCapsuleButton(
+                index = 1,
+                button = swapButton,
+                iconRes = R.drawable.ic_square_split_swap_horiz,
+                descriptionRes = R.string.square_split_action_swap_left_right,
+                isActive = false,
+            )
+            val compactActive = layout.isCompactViewportEnabled()
+            configureCapsuleButton(
+                index = 2,
+                button = thirdActionButton,
+                iconRes = R.drawable.ic_square_split_compact_viewport,
+                descriptionRes =
+                    if (compactActive) R.string.square_split_action_compact_viewport_on
+                    else R.string.square_split_action_compact_viewport_off,
+                isActive = compactActive,
+            )
+            val isNearMiddle =
+                middleTarget != null && abs(position - middleTarget.position) <= mSnapTolerancePx
+            val isAt68_32 =
+                secondLastTarget != null &&
+                    middleTarget != null &&
+                    secondLastTarget !== middleTarget &&
+                    abs(position - secondLastTarget.position) <= mSnapTolerancePx
+            configureCapsuleButton(
+                index = 3,
+                button = fourthActionButton,
+                iconRes = R.drawable.ic_square_split_ratio_68_32,
+                descriptionRes =
+                    if (isNearMiddle) R.string.square_split_action_snap_68_32
+                    else R.string.square_split_action_reset_50_50,
+                isActive = isAt68_32,
+            )
+        } else {
+            configureCapsuleButton(
+                index = 0,
+                button = orientationButton,
+                iconRes = R.drawable.ic_square_split_to_left_right,
+                descriptionRes = R.string.square_split_action_switch_to_left_right,
+                isActive = false,
+            )
+            configureCapsuleButton(
+                index = 1,
+                button = swapButton,
+                iconRes = R.drawable.ic_square_split_swap_vert,
+                descriptionRes = R.string.square_split_action_swap_top_bottom,
+                isActive = false,
+            )
+            val isAtVideoTarget =
+                secondLastTarget != null &&
+                    middleTarget != null &&
+                    secondLastTarget !== middleTarget &&
+                    abs(position - secondLastTarget.position) <= mSnapTolerancePx
+            configureCapsuleButton(
+                index = 2,
+                button = thirdActionButton,
+                iconRes = R.drawable.ic_square_split_video_16_9,
+                descriptionRes =
+                    if (isAtVideoTarget) R.string.square_split_action_video_16_9_active
+                    else R.string.square_split_action_video_16_9,
+                isActive = isAtVideoTarget,
+            )
+            val isAtRefTarget =
+                secondTarget != null &&
+                    middleTarget != null &&
+                    secondTarget !== middleTarget &&
+                    abs(position - secondTarget.position) <= mSnapTolerancePx
+            configureCapsuleButton(
+                index = 3,
+                button = fourthActionButton,
+                iconRes = R.drawable.ic_square_split_ratio_33_67,
+                descriptionRes =
+                    if (isAtRefTarget) R.string.square_split_action_ref_33_67_active
+                    else R.string.square_split_action_ref_33_67,
+                isActive = isAtRefTarget,
+            )
+        }
+    }
+
+    private fun configureCapsuleButton(
+        index: Int,
+        button: ImageView,
+        @DrawableRes iconRes: Int,
+        @StringRes descriptionRes: Int,
+        isActive: Boolean,
+    ) {
+        val currentUiMode = resources.configuration.uiMode
+        val newState = CapsuleButtonState(iconRes, descriptionRes, isActive, currentUiMode)
+        val prevState = mCapsuleButtonStates[index]
+        if (prevState == newState) {
+            return
+        }
+        mCapsuleButtonStates[index] = newState
+
+        if (prevState?.iconRes != iconRes) {
+            button.setImageResource(iconRes)
+        }
+        if (prevState?.isActive != isActive || prevState.uiMode != currentUiMode) {
+            button.setBackgroundResource(
+                if (isActive) R.drawable.square_split_capsule_button_bg_active
+                else R.drawable.square_split_capsule_button_bg
+            )
+            val tintColor =
+                context.getColor(
+                    if (isActive) com.android.internal.R.color.materialColorOnPrimaryContainer
+                    else com.android.internal.R.color.materialColorOnSurface
+                )
+            button.imageTintList = ColorStateList.valueOf(tintColor)
+            button.isSelected = isActive
+        }
+        if (prevState?.descriptionRes != descriptionRes) {
+            val label = context.getString(descriptionRes)
+            button.contentDescription = label
+            button.tooltipText = label
+        }
+    }
+
+    private fun onOrientationButtonClicked() {
+        if (mIsHiding) return
+        val layout = mSplitLayout ?: return
+        hideImmediate()
+        layout.onRequestToggleSplitOrientation()
+    }
+
+    private fun onSwapButtonClicked() {
+        if (mIsHiding) return
+        val layout = mSplitLayout ?: return
+        hide()
+        layout.onDoubleTappedDivider()
+    }
+
+    private fun onThirdActionButtonClicked() {
+        if (mIsHiding) return
+        val layout = mSplitLayout ?: return
+        if (layout.isLeftRightSplit) {
+            hideImmediate()
+            layout.onRequestToggleCompactViewport()
+        } else {
+            val snapAlgorithm = layout.mDividerSnapAlgorithm ?: return
+            val middleTarget = snapAlgorithm.middleTarget ?: return
+            val videoTarget = snapAlgorithm.secondLastSplitTarget ?: middleTarget
+            val position = layout.dividerPosition
+            val isAtVideoTarget =
+                videoTarget !== middleTarget &&
+                    abs(position - videoTarget.position) <= mSnapTolerancePx
+            val target = if (isAtVideoTarget) middleTarget else videoTarget
+            hide()
+            layout.snapToTarget(position, target)
+        }
+    }
+
+    private fun onFourthActionButtonClicked() {
+        if (mIsHiding) return
+        val layout = mSplitLayout ?: return
+        val snapAlgorithm = layout.mDividerSnapAlgorithm ?: return
+        val middleTarget = snapAlgorithm.middleTarget ?: return
+        val position = layout.dividerPosition
+        if (layout.isLeftRightSplit) {
+            val asymmetricTarget = snapAlgorithm.secondLastSplitTarget ?: middleTarget
+            val isNearMiddle = abs(position - middleTarget.position) <= mSnapTolerancePx
+            val target = if (isNearMiddle) asymmetricTarget else middleTarget
+            hide()
+            layout.snapToTarget(position, target)
+        } else {
+            val refTarget = snapAlgorithm.secondSplitTarget ?: middleTarget
+            val isAtRefTarget =
+                refTarget !== middleTarget &&
+                    abs(position - refTarget.position) <= mSnapTolerancePx
+            val target = if (isAtRefTarget) middleTarget else refTarget
+            hide()
+            layout.snapToTarget(position, target)
+        }
+    }
+
+    /** Returns the parallel-axis capsule touch width in pixels. */
+    fun getCapsuleTouchWidth(): Int {
+        val layout = mSplitLayout ?: return 0
+        val expectedLength =
+            2 * mCapsuleMainPadding +
+                CAPSULE_BUTTON_COUNT * mCapsuleButtonSize +
+                (CAPSULE_BUTTON_COUNT - 1) * mCapsuleButtonGap
+        val expectedWidth = if (layout.isLeftRightSplit) mCapsuleThickness else expectedLength
+        return maxOf(capsuleContainer.width, expectedWidth)
+    }
+
+    /** Returns the parallel-axis capsule touch height in pixels. */
+    fun getCapsuleTouchHeight(): Int {
+        val layout = mSplitLayout ?: return 0
+        val expectedLength =
+            2 * mCapsuleMainPadding +
+                CAPSULE_BUTTON_COUNT * mCapsuleButtonSize +
+                (CAPSULE_BUTTON_COUNT - 1) * mCapsuleButtonGap
+        val expectedHeight = if (layout.isLeftRightSplit) expectedLength else mCapsuleThickness
+        return maxOf(capsuleContainer.height, expectedHeight)
+    }
+
+    /** Unions the actual laid-out capsule container bounds in [rootView] coordinates into [outRect]. */
+    fun unionCapsuleBoundsInRoot(rootView: View, outRect: Rect) {
+        if (!isShowing || capsuleContainer.visibility != VISIBLE) return
+        if (capsuleContainer.width <= 0 || capsuleContainer.height <= 0) return
+        var offsetX = 0
+        var offsetY = 0
+        var current: View? = capsuleContainer
+        while (current != null && current !== rootView) {
+            offsetX += current.left + current.translationX.toInt()
+            offsetY += current.top + current.translationY.toInt()
+            current = current.parent as? View
+        }
+        if (current === rootView) {
+            outRect.union(
+                offsetX,
+                offsetY,
+                offsetX + capsuleContainer.width,
+                offsetY + capsuleContainer.height,
+            )
         }
     }
 
@@ -239,14 +704,17 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
     }
 
     /**
-     * Checks if the given screen coordinates fall within the bounds of any visible menu button.
+     * Checks if the given window-relative coordinates fall within the bounds of the visible menu.
      *
-     * @param x The screen-relative X coordinate.
-     * @param y The screen-relative Y coordinate.
-     * @return `true` if the touch is on a menu button, `false` otherwise.
+     * @param x The window-relative X coordinate.
+     * @param y The window-relative Y coordinate.
+     * @return `true` if the touch is inside the capsule container (or AOSP menu buttons).
      */
     fun isTouchInside(x: Float, y: Float): Boolean {
         if (!isShowing) return false
+        if (isSquareCapsuleEnabled()) {
+            return isTouchInView(capsuleContainer, x, y)
+        }
         return isTouchInView(prevButton, x, y) || isTouchInView(nextButton, x, y)
     }
 
@@ -258,12 +726,14 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
 
     private fun resetHideTimer() {
         removeCallbacks(mHideRunnable)
-        postDelayed(mHideRunnable, HIDE_TIMEOUT_MS)
+        val timeoutMs =
+            if (isSquareCapsuleEnabled()) SQUARE_CAPSULE_HIDE_TIMEOUT_MS else HIDE_TIMEOUT_MS
+        postDelayed(mHideRunnable, timeoutMs)
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        removeCallbacks(mHideRunnable)
+        hideImmediate()
     }
 
     @VisibleForTesting
@@ -272,7 +742,9 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
     }
 
     companion object {
+        private const val CAPSULE_BUTTON_COUNT = 4
         private const val TOUCH_ANIMATION_DURATION: Long = 150
         private const val HIDE_TIMEOUT_MS: Long = 3000
+        private const val SQUARE_CAPSULE_HIDE_TIMEOUT_MS: Long = 5000
     }
 }

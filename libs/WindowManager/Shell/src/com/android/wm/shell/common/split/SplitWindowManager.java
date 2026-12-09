@@ -143,18 +143,31 @@ public final class SplitWindowManager extends WindowlessWindowManager {
 
         final Rect dividerBounds = splitLayout.getDividerBounds();
 
-        int buttonSize = mContext.getResources()
-                .getDimensionPixelSize(R.dimen.split_divider_button_size);
-        int buttonGap = mContext.getResources()
-                .getDimensionPixelSize(R.dimen.split_divider_button_margin);
-        int handleThickness = mContext.getResources().getDimensionPixelSize(
-                splitLayout.isLeftRightSplit()
-                        ? R.dimen.split_divider_handle_height : R.dimen.split_divider_handle_width);
-
-        int requiredThickness = handleThickness + 2 * (buttonSize + buttonGap);
+        final int requiredThickness;
+        final boolean squareSplitEnabled = splitLayout.isSquareSplitEnhancementsEnabled();
+        if (squareSplitEnabled) {
+            int capsuleThickness = mContext.getResources()
+                    .getDimensionPixelSize(R.dimen.square_split_capsule_thickness);
+            int capsuleShadowPadding = mContext.getResources()
+                    .getDimensionPixelSize(R.dimen.square_split_capsule_shadow_padding);
+            requiredThickness = capsuleThickness + 2 * capsuleShadowPadding;
+        } else {
+            int buttonSize = mContext.getResources()
+                    .getDimensionPixelSize(R.dimen.split_divider_button_size);
+            int buttonGap = mContext.getResources()
+                    .getDimensionPixelSize(R.dimen.split_divider_button_margin);
+            int handleThickness = mContext.getResources().getDimensionPixelSize(
+                    splitLayout.isLeftRightSplit()
+                            ? R.dimen.split_divider_handle_height
+                            : R.dimen.split_divider_handle_width);
+            requiredThickness = handleThickness + 2 * (buttonSize + buttonGap);
+        }
         int currentThickness = splitLayout.isLeftRightSplit()
                 ? dividerBounds.width() : dividerBounds.height();
         mWindowExpansionPx = Math.max(0, requiredThickness - currentThickness);
+        if (squareSplitEnabled && (mWindowExpansionPx & 1) != 0) {
+            mWindowExpansionPx++;
+        }
 
         int widthExpansion = splitLayout.isLeftRightSplit() ? mWindowExpansionPx : 0;
         int heightExpansion = splitLayout.isLeftRightSplit() ? 0 : mWindowExpansionPx;

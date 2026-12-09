@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ~ Copyright (C) 2026 The Android Open Source Project
+  ~
+  ~ Licensed under the Apache License, Version 2.0 (the "License");
+  ~ you may not use this file except in compliance with the License.
+  ~ You may obtain a copy of the License at
+  ~
+  ~      http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~ Unless required by applicable law or agreed to in writing, software
+  ~ distributed under the License is distributed on an "AS IS" BASIS,
+  ~ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  ~ See the License for the specific language governing permissions and
+  ~ limitations under the License.
+  -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Left compact smartphone -->
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M4.25,3h5C10.22,3 11,3.78 11,4.75v14.5C11,20.22 10.22,21 9.25,21h-5C3.28,21 2.5,20.22 2.5,19.25V4.75C2.5,3.78 3.28,3 4.25,3zM4.3,5v12.2h4.9V5H4.3zM5.75,18.4h2v1.1h-2V18.4z" />
+    <!-- Right compact smartphone -->
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M14.75,3h5c0.97,0 1.75,0.78 1.75,1.75v14.5c0,0.97 -0.78,1.75 -1.75,1.75h-5C13.78,21 13,20.22 13,19.25V4.75C13,3.78 13.78,3 14.75,3zM14.8,5v12.2h4.9V5H14.8zM16.25,18.4h2v1.1h-2V18.4z" />
+</vector>

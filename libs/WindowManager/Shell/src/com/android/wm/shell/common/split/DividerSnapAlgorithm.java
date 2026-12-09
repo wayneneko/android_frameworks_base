@@ -53,6 +53,8 @@ public class DividerSnapAlgorithm {
 
     private static final int MIN_FLING_VELOCITY_DP_PER_SECOND = 400;
     private static final int MIN_DISMISS_VELOCITY_DP_PER_SECOND = 600;
+    private static final float SQUARE_LEFT_RIGHT_ASYMMETRIC_RATIO = 0.32f;
+    private static final int SQUARE_FREE_SNAP_THRESHOLD_DP = 20;
 
     /**
      * 3 snap targets: left/top has 16:9 ratio (for videos), 1:1, and right/bottom has 16:9 ratio
@@ -100,6 +102,9 @@ public class DividerSnapAlgorithm {
     private final boolean mIsLeftRightSplit;
     /** In SNAP_MODE_MINIMIZED, the side of the screen on which an app will "dock" when minimized */
     private final int mDockSide;
+    private final boolean mSquareSplitEnhancementsEnabled;
+    private final int mSquareFreeSnapThresholdPx;
+    private final int mRealStatusBarInsetTop;
 
     /**
      * The first snap target, counting from the top/left, and not including dismiss targets.
@@ -151,6 +156,15 @@ public class DividerSnapAlgorithm {
     public DividerSnapAlgorithm(Resources res, int displayWidth, int displayHeight, int dividerSize,
             boolean isLeftRightSplit, Rect insets, Rect pinnedTaskbarInsets, int dockSide,
             int displayId, boolean isMinimizedMode, boolean isHomeResizable) {
+        this(res, displayWidth, displayHeight, dividerSize, isLeftRightSplit, insets,
+                pinnedTaskbarInsets, dockSide, displayId, isMinimizedMode, isHomeResizable,
+                insets.top /* realStatusBarInsetTop */);
+    }
+
+    public DividerSnapAlgorithm(Resources res, int displayWidth, int displayHeight, int dividerSize,
+            boolean isLeftRightSplit, Rect insets, Rect pinnedTaskbarInsets, int dockSide,
+            int displayId, boolean isMinimizedMode, boolean isHomeResizable,
+            int realStatusBarInsetTop) {
         mMinFlingVelocityPxPerSecond =
                 MIN_FLING_VELOCITY_DP_PER_SECOND * res.getDisplayMetrics().density;
         mMinDismissVelocityPxPerSecond =
@@ -162,6 +176,11 @@ public class DividerSnapAlgorithm {
         mDockSide = dockSide;
         mInsets.set(insets);
         mPinnedTaskbarInsets.set(pinnedTaskbarInsets);
+        mSquareSplitEnhancementsEnabled = res.getBoolean(
+                com.android.internal.R.bool.config_squareSplitEnhancementsEnabled);
+        mSquareFreeSnapThresholdPx = Math.round(
+                SQUARE_FREE_SNAP_THRESHOLD_DP * res.getDisplayMetrics().density);
+        mRealStatusBarInsetTop = Math.max(0, realStatusBarInsetTop);
         final boolean enableNonDefaultDisplaySplitBugfix =
                 DesktopExperienceFlags.ENABLE_NON_DEFAULT_DISPLAY_SPLIT_BUGFIX.isTrue();
         if (Flags.enableFlexibleTwoAppSplit()
@@ -323,10 +342,15 @@ public class DividerSnapAlgorithm {
         }
         int minIndex = -1;
         float minDistance = Float.MAX_VALUE;
+        int rawMinDistance = Integer.MAX_VALUE;
         int size = mTargets.size();
         for (int i = 0; i < size; i++) {
             SnapTarget target = mTargets.get(i);
-            float distance = Math.abs(position - target.position);
+            int rawDistance = Math.abs(position - target.position);
+            if (rawDistance < rawMinDistance) {
+                rawMinDistance = rawDistance;
+            }
+            float distance = rawDistance;
             if (hardDismiss) {
                 distance /= target.distanceMultiplier;
             }
@@ -334,6 +358,14 @@ public class DividerSnapAlgorithm {
                 minIndex = i;
                 minDistance = distance;
             }
+        }
+        if (mSquareSplitEnhancementsEnabled
+                && isSecondSplitTargetAvailable()
+                && isSecondLastSplitTargetAvailable()
+                && position > mSecondSplitTarget.position
+                && position < mSecondLastSplitTarget.position
+                && rawMinDistance > mSquareFreeSnapThresholdPx) {
+            return new SnapTarget(position, SNAP_TO_NONE);
         }
         return mTargets.get(minIndex);
     }
@@ -457,9 +489,11 @@ public class DividerSnapAlgorithm {
 
         // If offscreen apps are supported, we are looking to add 5 targets.
         if (areOffscreenRatiosSupported()) {
-            // Find the desired sizes for a 10% app and a 33% app.
+            // Find the desired sizes for a 10% app and a 33% (or 32% on square L/R) app.
             float ratio10 = SplitSpec.OFFSCREEN_ASYMMETRIC_RATIO;
-            float ratio33 = SplitSpec.ONSCREEN_ONLY_ASYMMETRIC_RATIO;
+            float ratio33 = (mSquareSplitEnhancementsEnabled && mIsLeftRightSplit)
+                    ? SQUARE_LEFT_RIGHT_ASYMMETRIC_RATIO
+                    : SplitSpec.ONSCREEN_ONLY_ASYMMETRIC_RATIO;
             // Insets affect where we want to put the snap targets. For the 10% target: If there are
             // insets that interfere with the divider position (visually or blocking touch targets),
             // we make the size bigger by that amount to compensate. This happens with an enabled
@@ -477,7 +511,20 @@ public class DividerSnapAlgorithm {
             int leftTop10Position = size10;
             int rightBottom10Position = dividerMax - size10 - mDividerSize;
             int leftTop33Position = start + size33;
+            int middlePosition = getMiddleTargetPos();
             int rightBottom33Position = end - size33 - mDividerSize;
+            if (mSquareSplitEnhancementsEnabled && !mIsLeftRightSplit) {
+                // Fuse the 4th snap target (SNAP_TO_2_66_33) into an exact full-width 16:9 top
+                // video viewport using the un-inflated real top statusBar inset so 3-button nav
+                // bottom inset inflation never pushes the target past secondLastSplitTarget.
+                int video169Position =
+                        mRealStatusBarInsetTop + Math.round(mDisplayWidth * 9f / 16f);
+                int minTargetSpacingPx = Math.max(8, mSquareFreeSnapThresholdPx / 2);
+                if (video169Position > middlePosition + minTargetSpacingPx
+                        && video169Position < rightBottom10Position - minTargetSpacingPx) {
+                    rightBottom33Position = video169Position;
+                }
+            }
 
             // Get the desired layout for our current device/display/rotation.
             List<Integer> targetSpec = SplitSpec.getSnapTargetLayout(SNAP_FLEXIBLE_HYBRID,
@@ -485,7 +532,7 @@ public class DividerSnapAlgorithm {
 
             // Add 5 targets
             addNonDismissingTargets(List.of(leftTop10Position, leftTop33Position,
-                            getMiddleTargetPos(), rightBottom33Position, rightBottom10Position),
+                            middlePosition, rightBottom33Position, rightBottom10Position),
                     targetSpec);
         } else {
             // If offscreen apps are not supported, just add the regular 1-3 targets.

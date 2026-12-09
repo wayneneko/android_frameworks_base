@@ -79,6 +79,7 @@ import com.android.wm.shell.common.UserProfileContexts;
 import com.android.wm.shell.common.pip.PipBoundsState;
 import com.android.wm.shell.common.pip.PipDisplayLayoutState;
 import com.android.wm.shell.common.split.SplitState;
+import com.android.wm.shell.common.split.SquareSplitController;
 import com.android.wm.shell.common.suppliers.TransactionSupplier;
 import com.android.wm.shell.common.transition.TransitionStateHolder;
 import com.android.wm.shell.compatui.api.CompatUIHandler;
@@ -590,7 +591,8 @@ public abstract class WMShellModule {
             MSDLPlayer msdlPlayer,
             Optional<BubbleController> bubbleController,
             Optional<ClientFullscreenRequestController> clientFullscreenRequestController,
-            Optional<PackageUpdateController> packageUpdateController) {
+            Optional<PackageUpdateController> packageUpdateController,
+            SquareSplitController squareSplitController) {
         return new SplitScreenController(
                 context,
                 shellInit,
@@ -622,7 +624,8 @@ public abstract class WMShellModule {
                 msdlPlayer,
                 bubbleController,
                 clientFullscreenRequestController,
-                packageUpdateController);
+                packageUpdateController,
+                squareSplitController);
     }
 
     //

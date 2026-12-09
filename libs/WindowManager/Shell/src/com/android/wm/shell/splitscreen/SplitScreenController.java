@@ -99,6 +99,7 @@ import com.android.wm.shell.common.SingleInstanceRemoteListener;
 import com.android.wm.shell.common.SyncTransactionQueue;
 import com.android.wm.shell.common.split.SplitScreenUtils;
 import com.android.wm.shell.common.split.SplitState;
+import com.android.wm.shell.common.split.SquareSplitController;
 import com.android.wm.shell.desktopmode.DesktopTasksController;
 import com.android.wm.shell.desktopmode.DesktopUserRepositories;
 import com.android.wm.shell.draganddrop.DragAndDropController;
@@ -223,6 +224,7 @@ public class SplitScreenController implements SplitDragPolicy.Starter,
     private final Optional<BubbleController> mBubbleController;
     private final Optional<ClientFullscreenRequestController> mClientFullscreenRequestController;
     private final Optional<PackageUpdateController> mPackageUpdateController;
+    @Nullable private final SquareSplitController mSquareSplitController;
 
     @VisibleForTesting
     StageCoordinator mStageCoordinator;
@@ -265,6 +267,49 @@ public class SplitScreenController implements SplitDragPolicy.Starter,
             Optional<BubbleController> bubbleController,
             Optional<ClientFullscreenRequestController> clientFullscreenRequestController,
             Optional<PackageUpdateController> packageUpdateController) {
+        this(context, shellInit, shellCommandHandler, shellController, shellTaskOrganizer,
+                syncQueue, rootTDAOrganizer, displayController, displayImeController,
+                displayInsetsController, dragAndDropController, transitions, transactionPool,
+                iconProvider, recentTasks, launchAdjacentController, windowDecorViewModel,
+                desktopTasksController, desktopUserRepositories, stageCoordinator,
+                multiInstanceHelper, splitState, mainExecutor, mainHandler,
+                rootDisplayAreaOrganizer, desktopState, activityTaskManager, msdlPlayer,
+                bubbleController, clientFullscreenRequestController, packageUpdateController,
+                null /* squareSplitController */);
+    }
+
+    public SplitScreenController(Context context,
+            ShellInit shellInit,
+            ShellCommandHandler shellCommandHandler,
+            ShellController shellController,
+            ShellTaskOrganizer shellTaskOrganizer,
+            SyncTransactionQueue syncQueue,
+            RootTaskDisplayAreaOrganizer rootTDAOrganizer,
+            DisplayController displayController,
+            DisplayImeController displayImeController,
+            DisplayInsetsController displayInsetsController,
+            DragAndDropController dragAndDropController,
+            Transitions transitions,
+            TransactionPool transactionPool,
+            IconProvider iconProvider,
+            Optional<RecentTasksController> recentTasks,
+            LaunchAdjacentController launchAdjacentController,
+            Optional<WindowDecorViewModel> windowDecorViewModel,
+            Optional<DesktopTasksController> desktopTasksController,
+            Optional<DesktopUserRepositories> desktopUserRepositories,
+            @Nullable StageCoordinator stageCoordinator,
+            MultiInstanceHelper multiInstanceHelper,
+            SplitState splitState,
+            ShellExecutor mainExecutor,
+            Handler mainHandler,
+            RootDisplayAreaOrganizer rootDisplayAreaOrganizer,
+            DesktopState desktopState,
+            IActivityTaskManager activityTaskManager,
+            MSDLPlayer msdlPlayer,
+            Optional<BubbleController> bubbleController,
+            Optional<ClientFullscreenRequestController> clientFullscreenRequestController,
+            Optional<PackageUpdateController> packageUpdateController,
+            @Nullable SquareSplitController squareSplitController) {
         mShellCommandHandler = shellCommandHandler;
         mShellController = shellController;
         mTaskOrganizer = shellTaskOrganizer;
@@ -297,6 +342,7 @@ public class SplitScreenController implements SplitDragPolicy.Starter,
         mBubbleController = bubbleController;
         mClientFullscreenRequestController = clientFullscreenRequestController;
         mPackageUpdateController = packageUpdateController;
+        mSquareSplitController = squareSplitController;
         // TODO(b/238217847): Temporarily add this check here until we can remove the dynamic
         //                    override for this controller from the base module
         if (ActivityTaskManager.supportsSplitScreenMultiWindow(context)) {
@@ -350,7 +396,7 @@ public class SplitScreenController implements SplitDragPolicy.Starter,
                 mWindowDecorViewModel, mSplitState, mDesktopTasksController,
                 mDesktopUserRepositories, mRootTDAOrganizer, mRootDisplayAreaOrganizer,
                 mDesktopState, mActivityTaskManager, mMSDLPlayer, mBubbleController,
-                mPackageUpdateController);
+                mPackageUpdateController, mSquareSplitController);
     }
 
     @Override

@@ -24,12 +24,16 @@ import static android.app.WindowConfiguration.WINDOWING_MODE_FREEFORM;
 import static android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN;
 import static android.app.WindowConfiguration.WINDOWING_MODE_UNDEFINED;
 import static android.content.Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT;
+import static android.content.res.Configuration.DENSITY_DPI_UNDEFINED;
+import static android.content.res.Configuration.SCREEN_HEIGHT_DP_UNDEFINED;
+import static android.content.res.Configuration.SCREEN_WIDTH_DP_UNDEFINED;
 import static android.content.res.Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED;
 import static android.view.Display.DEFAULT_DISPLAY;
 import static android.view.Display.INVALID_DISPLAY;
 import static android.view.WindowManager.TRANSIT_CHANGE;
 import static android.view.WindowManager.TRANSIT_CLOSE;
 import static android.view.WindowManager.TRANSIT_KEYGUARD_OCCLUDE;
+import static android.view.WindowManager.TRANSIT_OPEN;
 import static android.view.WindowManager.TRANSIT_TO_BACK;
 import static android.view.WindowManager.TRANSIT_TO_FRONT;
 import static android.window.TransitionInfo.FLAG_IS_DISPLAY;
@@ -167,6 +171,7 @@ import com.android.wm.shell.common.split.SplitLayout;
 import com.android.wm.shell.common.split.SplitState;
 import com.android.wm.shell.common.split.SplitTransitionUtils;
 import com.android.wm.shell.common.split.SplitWindowManager;
+import com.android.wm.shell.common.split.SquareSplitController;
 import com.android.wm.shell.desktopmode.DesktopTasksController;
 import com.android.wm.shell.desktopmode.DesktopUserRepositories;
 import com.android.wm.shell.desktopmode.data.DesktopRepository;
@@ -265,6 +270,8 @@ public class StageCoordinator extends StageCoordinatorAbstract {
     private final MSDLPlayer mMSDLPlayer;
     private final Optional<BubbleController> mBubbleController;
     private final Optional<PackageUpdateController> mPackageUpdateController;
+    @Nullable private final SquareSplitController mSquareSplitController;
+    private final boolean mSquareSplitEnhancementsEnabled;
 
 
     private final Rect mTempRect1 = new Rect();
@@ -450,6 +457,30 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             IActivityTaskManager activityTaskManager, MSDLPlayer msdlPlayer,
             Optional<BubbleController> bubbleController,
             Optional<PackageUpdateController> packageUpdateController) {
+        this(context, displayId, syncQueue, taskOrganizer, displayController, displayImeController,
+                displayInsetsController, transitions, transactionPool, iconProvider, mainExecutor,
+                mainHandler, recentTasks, launchAdjacentController, windowDecorViewModel,
+                splitState, desktopTasksController, desktopUserRepositories, rootTDAOrganizer,
+                rootDisplayAreaOrganizer, desktopState, activityTaskManager, msdlPlayer,
+                bubbleController, packageUpdateController, null /* squareSplitController */);
+    }
+
+    protected StageCoordinator(Context context, int displayId, SyncTransactionQueue syncQueue,
+            ShellTaskOrganizer taskOrganizer, DisplayController displayController,
+            DisplayImeController displayImeController,
+            DisplayInsetsController displayInsetsController, Transitions transitions,
+            TransactionPool transactionPool, IconProvider iconProvider, ShellExecutor mainExecutor,
+            Handler mainHandler, Optional<RecentTasksController> recentTasks,
+            LaunchAdjacentController launchAdjacentController,
+            Optional<WindowDecorViewModel> windowDecorViewModel, SplitState splitState,
+            Optional<DesktopTasksController> desktopTasksController,
+            Optional<DesktopUserRepositories> desktopUserRepositories,
+            RootTaskDisplayAreaOrganizer rootTDAOrganizer,
+            RootDisplayAreaOrganizer rootDisplayAreaOrganizer, DesktopState desktopState,
+            IActivityTaskManager activityTaskManager, MSDLPlayer msdlPlayer,
+            Optional<BubbleController> bubbleController,
+            Optional<PackageUpdateController> packageUpdateController,
+            @Nullable SquareSplitController squareSplitController) {
         mContext = context;
         mDisplayId = displayId;
         mSyncQueue = syncQueue;
@@ -469,6 +500,15 @@ public class StageCoordinator extends StageCoordinatorAbstract {
         mMSDLPlayer = msdlPlayer;
         mBubbleController = bubbleController;
         mPackageUpdateController = packageUpdateController;
+        mSquareSplitController = squareSplitController;
+        mSquareSplitEnhancementsEnabled = squareSplitController != null
+                ? squareSplitController.isEnabled()
+                : mContext.getResources().getBoolean(
+                        com.android.internal.R.bool.config_squareSplitEnhancementsEnabled);
+        if (mSquareSplitEnhancementsEnabled && mSquareSplitController != null) {
+            mSquareSplitController.setPreferenceChangeListener(
+                    this::onSquareSplitPreferencesChanged);
+        }
 
         final TaskPropertiesRequest taskProperties = new TaskPropertiesRequest()
                 .setForceOpaque(true);
@@ -581,6 +621,9 @@ public class StageCoordinator extends StageCoordinatorAbstract {
         mMSDLPlayer = msdlPlayer;
         mBubbleController = bubbleController;
         mPackageUpdateController = packageUpdateController;
+        mSquareSplitController = null;
+        mSquareSplitEnhancementsEnabled = mContext.getResources().getBoolean(
+                com.android.internal.R.bool.config_squareSplitEnhancementsEnabled);
 
         mDisplayController.addDisplayWindowListener(this);
         transitions.addHandler(this);
@@ -1124,8 +1167,24 @@ public class StageCoordinator extends StageCoordinatorAbstract {
      */
     private void startSingleTask(int taskId, Bundle options, WindowContainerTransaction wct,
             RemoteTransition remoteTransition) {
-        if (mMainStage.containsTask(taskId) || mSideStage.containsTask(taskId)) {
+        final boolean wasInSplit =
+                mMainStage.containsTask(taskId) || mSideStage.containsTask(taskId);
+        if (wasInSplit) {
+            if (mSquareSplitEnhancementsEnabled) {
+                mRecentTasks.ifPresent(recentTasks -> {
+                    mMainStage.doForAllChildTasks(recentTasks::removeSplitPair);
+                    mSideStage.doForAllChildTasks(recentTasks::removeSplitPair);
+                });
+            }
             prepareExitSplitScreen(STAGE_TYPE_UNDEFINED, wct, EXIT_REASON_FULLSCREEN_REQUEST);
+            if (mSquareSplitEnhancementsEnabled) {
+                setDividerVisibility(false, null);
+                onExitingSplit();
+                if (remoteTransition == null && mSplitLayout != null) {
+                    mSplitLayout.release();
+                }
+                logExit(EXIT_REASON_FULLSCREEN_REQUEST);
+            }
         }
         if (mRecentTasks.isPresent()) {
             mRecentTasks.get().removeSplitPair(taskId);
@@ -1147,6 +1206,15 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             }
         }
         wct.startTask(taskId, outOptions[0]);
+        startFullscreenTransitionSafe(wct, remoteTransition);
+    }
+
+    private void startFullscreenTransitionSafe(WindowContainerTransaction wct,
+            @Nullable RemoteTransition remoteTransition) {
+        if (mSquareSplitEnhancementsEnabled && remoteTransition == null) {
+            mTransitions.startTransition(TRANSIT_OPEN, wct, null /* handler */);
+            return;
+        }
         mSplitTransitions.startFullscreenTransition(wct, remoteTransition);
     }
 
@@ -1163,7 +1231,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             options1 = options1 != null ? options1 : new Bundle();
             addActivityOptions(options1, null, WINDOWING_MODE_FULLSCREEN);
             wct.startShortcut(mContext.getPackageName(), shortcutInfo, options1);
-            mSplitTransitions.startFullscreenTransition(wct, remoteTransition);
+            startFullscreenTransitionSafe(wct, remoteTransition);
             return;
         }
 
@@ -1313,6 +1381,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
     private void prepareStartWithTask(@NonNull WindowContainerTransaction wct, int mainTaskId,
             @Nullable Bundle mainOptions, @PersistentSnapPosition int snapPosition,
             @Nullable InstanceId instanceId, @SplitPosition int splitPosition) {
+        syncSplitLayoutWithUserPreferencesIfInactive();
         if (!isSplitActive()) {
             // Build a request WCT that will launch both apps such that task 0 is on the main stage
             // while task 1 is on the side stage.
@@ -1370,7 +1439,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             } else {
                 wct.sendPendingIntent(pendingIntent1, fillInIntent1, options1);
             }
-            mSplitTransitions.startFullscreenTransition(wct, remoteTransition);
+            startFullscreenTransitionSafe(wct, remoteTransition);
             return;
         }
 
@@ -1389,6 +1458,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             return;
         }
 
+        syncSplitLayoutWithUserPreferencesIfInactive();
         if (!isSplitActive()) {
             // Build a request WCT that will launch both apps such that task 0 is on the main stage
             // while task 1 is on the side stage.
@@ -1475,7 +1545,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             if (shortcutInfo1 != null || shortcutInfo2 != null) {
                 ShortcutInfo infoToLaunch = secondIntentPipped ? shortcutInfo1 : shortcutInfo2;
                 wct.startShortcut(mContext.getPackageName(), infoToLaunch, options);
-                mSplitTransitions.startFullscreenTransition(wct, remoteTransition);
+                startFullscreenTransitionSafe(wct, remoteTransition);
             } else {
                 PendingIntent intentToLaunch = secondIntentPipped ? pendingIntent1 : pendingIntent2;
                 Intent fillInIntentToLaunch = secondIntentPipped ? fillInIntent1 : fillInIntent2;
@@ -1494,7 +1564,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
         Bundle optionsToLaunch = options != null ? options : new Bundle();
         addActivityOptions(optionsToLaunch, null, WINDOWING_MODE_FULLSCREEN);
         wct.sendPendingIntent(pendingIntent, fillInIntent, optionsToLaunch);
-        mSplitTransitions.startFullscreenTransition(wct, remoteTransition);
+        startFullscreenTransitionSafe(wct, remoteTransition);
     }
 
     private void setEnterInstanceId(InstanceId instanceId) {
@@ -1766,6 +1836,10 @@ public class StageCoordinator extends StageCoordinatorAbstract {
      */
     void onKeyguardStateChanged(boolean active, boolean occludingTaskRunning) {
         mKeyguardActive = active;
+        if (mSquareSplitEnhancementsEnabled && mSplitLayout != null) {
+            mSplitLayout.setDividerInteractive(!mKeyguardActive, false /* hideHandle */,
+                    "onKeyguardStateChanged");
+        }
         if (!isSplitActive()) {
             return;
         }
@@ -1887,6 +1961,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             deactivateSplit(wct, STAGE_TYPE_UNDEFINED);
             wct.reorder(mSplitRootTaskInfo.token, false /* onTop */);
             setRootForceTranslucent(true, wct);
+            clearAllStagesDensityOverrides(wct);
             wct.setBounds(mSideStage.mRootTaskInfo.token, mTempRect1);
             onTransitionAnimationComplete();
         } else {
@@ -1894,6 +1969,10 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             // another side split(Moving its children to bottom).
             mIsExiting = true;
             childrenToTop.resetBounds(wct);
+            if (mSquareSplitEnhancementsEnabled) {
+                (childrenToTop == mMainStage ? mSideStage : mMainStage)
+                        .clearDensityAndScreenSizeOverrides(wct);
+            }
             wct.reorder(childrenToTop.mRootTaskInfo.token, true);
         }
         wct.setReparentLeafTaskIfRelaunch(mSplitRootTaskInfo.token,
@@ -1919,6 +1998,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
                             getNewParentTokenForStage(mSideStage, mRootTDAOrganizer));
                     finishedWCT.reorder(mSplitRootTaskInfo.token, false /* toTop */);
                     setRootForceTranslucent(true, finishedWCT);
+                    clearAllStagesDensityOverrides(finishedWCT);
                     finishedWCT.setBounds(mSideStage.mRootTaskInfo.token, mTempRect1);
                     mSyncQueue.queue(finishedWCT);
                     mSyncQueue.runInSync(at -> {
@@ -1939,6 +2019,9 @@ public class StageCoordinator extends StageCoordinatorAbstract {
 
     void dismissSplitScreen(int toTopTaskId, @ExitReason int exitReason) {
         if (!isSplitActive()) return;
+        if (mSquareSplitEnhancementsEnabled) {
+            clearSplitPairedInRecents(exitReason);
+        }
         final int stage = getCurrentStageTypeOfTask(toTopTaskId);
         final WindowContainerTransaction wct = new WindowContainerTransaction();
         prepareExitSplitScreen(stage, wct, exitReason);
@@ -2092,9 +2175,17 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             }
             final int targetWindowingMode = getTargetWindowingModeWhenExitSplit(
                     mRootTDAOrganizer, mDisplayId);
-            toTopStage.doForAllChildTaskInfos(taskInfo -> {
-                wct.setWindowingMode(taskInfo.token, targetWindowingMode);
-            });
+            if (toTopStage != null) {
+                toTopStage.doForAllChildTaskInfos(taskInfo -> {
+                    wct.setWindowingMode(taskInfo.token, targetWindowingMode);
+                });
+            }
+            if (mSquareSplitEnhancementsEnabled && stageToTop == STAGE_TYPE_UNDEFINED
+                    && !enableFlexibleSplit()) {
+                mMainStage.doForAllChildTaskInfos(taskInfo -> {
+                    wct.setWindowingMode(taskInfo.token, targetWindowingMode);
+                });
+            }
         }
 
         // Reparent split root task to default display if `ENABLE_NON_DEFAULT_DISPLAY_SPLIT_BUGFIX`
@@ -2105,6 +2196,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
         }
 
         deactivateSplit(wct, stageToTop);
+        clearAllStagesDensityOverrides(wct);
         mSplitState.exit();
     }
 
@@ -2125,6 +2217,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
                         + "displayId=%d",
                 startPosition, resizeAnim, taskInfo != null ? taskInfo.displayId : -1);
         onSplitScreenEnter();
+        syncSplitLayoutWithUserPreferencesIfInactive();
         // Preemptively reset the reparenting behavior if we know that we are entering, as starting
         // split tasks with activity trampolines can inadvertently trigger the task to be
         // reparented out of the split root mid-launch
@@ -2202,6 +2295,11 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             // split bounds.
             wct.setSmallestScreenWidthDp(mMainStage.mRootTaskInfo.token,
                     SMALLEST_SCREEN_WIDTH_DP_UNDEFINED);
+            if (mSquareSplitEnhancementsEnabled) {
+                wct.setDensityDpi(mMainStage.mRootTaskInfo.token, DENSITY_DPI_UNDEFINED);
+                wct.setScreenSizeDp(mMainStage.mRootTaskInfo.token,
+                        SCREEN_WIDTH_DP_UNDEFINED, SCREEN_HEIGHT_DP_UNDEFINED);
+            }
             mSplitLayout.getInvisibleBounds(mTempRect1);
             mSplitLayout.setTaskBounds(wct, mSideStage.mRootTaskInfo, mTempRect1);
         }
@@ -2310,6 +2408,11 @@ public class StageCoordinator extends StageCoordinatorAbstract {
     @Override
     int calculateCurrentSnapPosition() {
         return mSplitLayout.calculateCurrentSnapPosition();
+    }
+
+    @Override
+    boolean isSquareSplitEnhancementsEnabled() {
+        return mSquareSplitEnhancementsEnabled;
     }
 
     private void addActivityOptions(Bundle opts, @Nullable StageTaskListener launchTarget) {
@@ -2456,6 +2559,29 @@ public class StageCoordinator extends StageCoordinatorAbstract {
                     recentTasks.removeSplitPair(taskId);
                 });
                 dismissSplitScreen(INVALID_TASK_ID, EXIT_REASON_ROOT_TASK_VANISHED);
+            } else if (mSquareSplitEnhancementsEnabled
+                    && isSplitActive()
+                    && !isSplitScreenVisible()
+                    && !mIsExiting
+                    && mSplitRequest == null
+                    && !mIsDropEnteringSplitInvisible
+                    && mSplitTransitions.mPendingEnter == null
+                    && mSplitTransitions.mPendingDismiss == null
+                    && hasEmptyActiveStage()) {
+                ProtoLog.d(WM_SHELL_SPLIT_SCREEN,
+                        "onChildTaskStatusChanged: background half-empty split for vanished "
+                                + "task=%d, dismissing stranded split",
+                        taskId);
+                mRecentTasks.ifPresent(recentTasks -> {
+                    recentTasks.removeSplitPair(taskId);
+                    if (enableFlexibleSplit()) {
+                        runForActiveStages(s -> s.doForAllChildTasks(recentTasks::removeSplitPair));
+                    } else {
+                        mMainStage.doForAllChildTasks(recentTasks::removeSplitPair);
+                        mSideStage.doForAllChildTasks(recentTasks::removeSplitPair);
+                    }
+                });
+                dismissSplitInBackground(EXIT_REASON_APP_FINISHED);
             }
         }
 
@@ -2620,7 +2746,8 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             mSplitLayout = new SplitLayout(TAG + "SplitDivider", mContext,
                     mSplitRootTaskInfo.configuration, this, mParentContainerCallbacks,
                     mDisplayController, mDisplayImeController, mTaskOrganizer, parallaxType,
-                    mSplitState, mMainHandler, mStatusBarHider, mDesktopState, mMSDLPlayer);
+                    mSplitState, mMainHandler, mStatusBarHider, mDesktopState, mMSDLPlayer,
+                    mSquareSplitController);
             mDisplayInsetsController.addInsetsChangedListener(mDisplayId, mSplitLayout);
         }
 
@@ -2963,6 +3090,288 @@ public class StageCoordinator extends StageCoordinatorAbstract {
     @Override
     public void onDoubleTappedDivider() {
         switchSplitPosition("double tap");
+    }
+
+    @Override
+    public void onRequestToggleSplitOrientation() {
+        if (!mSquareSplitEnhancementsEnabled || mSplitLayout == null) {
+            return;
+        }
+        toggleSplitOrientation(!mSplitLayout.isLeftRightSplit(), true /* persistPreference */);
+    }
+
+    @Override
+    public void onRequestToggleCompactViewport() {
+        if (!mSquareSplitEnhancementsEnabled || mSplitLayout == null) {
+            return;
+        }
+        applyCompactViewportChange(!mSplitLayout.isCompactViewportEnabled(),
+                true /* persistPreference */);
+    }
+
+    private void onSquareSplitPreferencesChanged(
+            boolean orientationChanged, boolean compactViewportChanged) {
+        if (!mSquareSplitEnhancementsEnabled || mSplitLayout == null
+                || mSquareSplitController == null || mDisplayId != DEFAULT_DISPLAY) {
+            return;
+        }
+        final boolean preferredLeftRight = mSquareSplitController.isLeftRightSplitPreferred();
+        if (mSplitLayout.isLeftRightSplit() != preferredLeftRight) {
+            toggleSplitOrientation(preferredLeftRight, false /* persistPreference */);
+        } else if (compactViewportChanged) {
+            applyCompactViewportChange(mSquareSplitController.isCompactViewportEnabled(),
+                    false /* persistPreference */);
+        }
+    }
+
+    private void syncSplitLayoutWithUserPreferencesIfInactive() {
+        if (!mSquareSplitEnhancementsEnabled || mSplitLayout == null
+                || mSquareSplitController == null || isSplitActive()
+                || mDisplayId != DEFAULT_DISPLAY) {
+            return;
+        }
+        final boolean preferredLeftRight = mSquareSplitController.isLeftRightSplitPreferred();
+        if (mSplitLayout.isLeftRightSplit() != preferredLeftRight) {
+            mSplitLayout.applySquareOrientationChange(preferredLeftRight);
+        }
+    }
+
+    private boolean canRunLiveSquareLayoutTransition() {
+        if (!mSquareSplitEnhancementsEnabled || mSplitLayout == null
+                || mSplitRootTaskInfo == null) {
+            return false;
+        }
+        return !mSplitLayout.isCurrentlySwapping()
+                && !mSplitLayout.isCurrentlyDividerFlinging()
+                && mSplitTransitions.mPendingEnter == null
+                && mSplitTransitions.mPendingDismiss == null
+                && mSplitTransitions.mPendingResize == null
+                && !mIsExiting
+                && !mKeyguardActive;
+    }
+
+    private void toggleSplitOrientation(boolean targetLeftRightSplit, boolean persistPreference) {
+        if (!mSquareSplitEnhancementsEnabled || mSplitLayout == null) {
+            return;
+        }
+        if (mSplitLayout.isLeftRightSplit() == targetLeftRightSplit) {
+            return;
+        }
+        if (!isSplitActive()) {
+            if (persistPreference && mSquareSplitController != null) {
+                mSquareSplitController.setLeftRightSplitPreferred(targetLeftRightSplit);
+            }
+            mSplitLayout.applySquareOrientationChange(targetLeftRightSplit);
+            return;
+        }
+        if (!isSplitScreenVisible()) {
+            if (persistPreference && mSquareSplitController != null) {
+                mSquareSplitController.setLeftRightSplitPreferred(targetLeftRightSplit);
+            }
+            mSplitLayout.resetImeForOrientationSwitch();
+            setExcludeImeInsets(false);
+            mSplitLayout.applySquareOrientationChange(targetLeftRightSplit);
+            final WindowContainerTransaction wct = new WindowContainerTransaction();
+            if (updateWindowBounds(mSplitLayout, wct)) {
+                mTaskOrganizer.applyTransaction(wct);
+            }
+            updateRecentTasksSplitPair();
+            sendOnBoundsChanged();
+            return;
+        }
+        if (!canRunLiveSquareLayoutTransition()) {
+            ProtoLog.d(WM_SHELL_SPLIT_SCREEN,
+                    "toggleSplitOrientation: skipping due to in-flight animation or transition");
+            return;
+        }
+
+        ProtoLog.d(WM_SHELL_SPLIT_SCREEN, "toggleSplitOrientation: leftRight=%b",
+                targetLeftRightSplit);
+
+        // Reset IME offset/dim state and restore divider interactivity BEFORE rebuilding
+        // SplitWindowManager so mLastDividerInteractive is never inherited as false.
+        mSplitLayout.resetImeForOrientationSwitch();
+        setExcludeImeInsets(false);
+        setLayoutOffsetTarget(0, 0, mSplitLayout);
+
+        if (persistPreference && mSquareSplitController != null) {
+            mSquareSplitController.setLeftRightSplitPreferred(targetLeftRightSplit);
+        }
+
+        final List<SplitDecorManager> decorManagers = new ArrayList<>();
+        showImmediateResizeVeils(decorManagers);
+
+        mSplitLayout.applySquareOrientationChange(targetLeftRightSplit);
+        mSplitLayout.rebuildDividerWindowForResizeTransition();
+
+        final WindowContainerTransaction wct = new WindowContainerTransaction();
+        updateWindowBounds(mSplitLayout, wct);
+        sendOnBoundsChanged();
+        updateRecentTasksSplitPair();
+        runSquareResizeTransition(wct, decorManagers, "toggleSplitOrientation");
+    }
+
+    private void applyCompactViewportChange(boolean targetEnabled, boolean persistPreference) {
+        if (!mSquareSplitEnhancementsEnabled || mSplitLayout == null) {
+            return;
+        }
+        if (persistPreference && mSquareSplitController != null
+                && mSquareSplitController.isCompactViewportEnabled() == targetEnabled) {
+            return;
+        }
+        if (isSplitActive() && isSplitScreenVisible() && mSplitLayout.isLeftRightSplit()
+                && !canRunLiveSquareLayoutTransition()) {
+            ProtoLog.d(WM_SHELL_SPLIT_SCREEN,
+                    "applyCompactViewportChange: skipping due to in-flight animation/transition");
+            return;
+        }
+
+        if (persistPreference && mSquareSplitController != null) {
+            mSquareSplitController.setCompactViewportEnabled(targetEnabled);
+        }
+
+        mSplitLayout.invalidateContentBounds();
+        if (!isSplitActive() || !mSplitLayout.isLeftRightSplit()) {
+            return;
+        }
+        if (!isSplitScreenVisible()) {
+            final WindowContainerTransaction wct = new WindowContainerTransaction();
+            if (updateWindowBounds(mSplitLayout, wct)) {
+                mTaskOrganizer.applyTransaction(wct);
+            }
+            return;
+        }
+
+        final List<SplitDecorManager> decorManagers = new ArrayList<>();
+        showImmediateResizeVeils(decorManagers);
+        final WindowContainerTransaction wct = new WindowContainerTransaction();
+        final boolean changed = updateWindowBounds(mSplitLayout, wct);
+        if (!changed) {
+            final SurfaceControl.Transaction t = mTransactionPool.acquire();
+            for (SplitDecorManager decor : decorManagers) {
+                decor.releaseDecor(t);
+            }
+            t.apply();
+            mTransactionPool.release(t);
+            return;
+        }
+        sendOnBoundsChanged();
+        updateRecentTasksSplitPair();
+        runSquareResizeTransition(wct, decorManagers, "toggleCompactViewport");
+    }
+
+    private void showImmediateResizeVeils(List<SplitDecorManager> outDecorManagers) {
+        final Rect displayBounds = mSplitLayout.getRootBounds();
+        final Rect emptySideBounds = new Rect();
+        final SurfaceControl.Transaction veilT = mTransactionPool.acquire();
+        if (enableFlexibleSplit()) {
+            StageTaskListener ltStage = mStageOrderOperator.getStageForLegacyPosition(
+                    SPLIT_POSITION_TOP_OR_LEFT, false /* checkAllStagesIfNotActive */);
+            StageTaskListener brStage = mStageOrderOperator.getStageForLegacyPosition(
+                    SPLIT_POSITION_BOTTOM_OR_RIGHT, false /* checkAllStagesIfNotActive */);
+            applyImmediateStageVeil(ltStage, mSplitLayout.getTopLeftBounds(),
+                    emptySideBounds, displayBounds, veilT, outDecorManagers);
+            applyImmediateStageVeil(brStage, mSplitLayout.getBottomRightBounds(),
+                    emptySideBounds, displayBounds, veilT, outDecorManagers);
+        } else {
+            applyImmediateStageVeil(getTopLeftStage(), mSplitLayout.getTopLeftBounds(),
+                    emptySideBounds, displayBounds, veilT, outDecorManagers);
+            applyImmediateStageVeil(getBottomRightStage(), mSplitLayout.getBottomRightBounds(),
+                    emptySideBounds, displayBounds, veilT, outDecorManagers);
+        }
+        veilT.apply();
+        mTransactionPool.release(veilT);
+    }
+
+    private void applyImmediateStageVeil(
+            @Nullable StageTaskListener stage,
+            Rect stageBounds,
+            Rect emptySideBounds,
+            Rect displayBounds,
+            SurfaceControl.Transaction t,
+            List<SplitDecorManager> outDecorManagers) {
+        if (stage == null || stage.mRootTaskInfo == null) {
+            return;
+        }
+        final SplitDecorManager decor = stage.getSplitDecorManager();
+        if (decor == null) {
+            return;
+        }
+        outDecorManagers.add(decor);
+        mTempRect1.set(stageBounds);
+        if (!mTempRect1.intersect(displayBounds)) {
+            mTempRect1.set(displayBounds);
+        }
+        stage.onResizing(mTempRect1, emptySideBounds, displayBounds, t,
+                0 /* offsetX */, 0 /* offsetY */, true /* immediately */);
+    }
+
+    private void runSquareResizeTransition(
+            WindowContainerTransaction wct,
+            List<SplitDecorManager> decorManagers,
+            String reason) {
+        mSplitLayout.setDividerInteractive(false, false, reason + "_start");
+        mSplitTransitions.startResizeTransition(wct, this, (aborted, finishT) -> {
+            mSplitLayout.setDividerInteractive(!mKeyguardActive, false, reason + "_consumed");
+            if (finishT != null) {
+                for (SplitDecorManager decor : decorManagers) {
+                    decor.releaseDecor(finishT);
+                }
+            } else {
+                final SurfaceControl.Transaction tmpT = mTransactionPool.acquire();
+                for (SplitDecorManager decor : decorManagers) {
+                    decor.releaseDecor(tmpT);
+                }
+                tmpT.apply();
+                mTransactionPool.release(tmpT);
+            }
+        }, (finishWct, finishT) -> {
+            mSplitLayout.setDividerInteractive(!mKeyguardActive, false, reason + "_finish");
+            if (finishT != null) {
+                for (SplitDecorManager decor : decorManagers) {
+                    decor.onResized(finishT, null);
+                }
+                updateSurfaceBounds(mSplitLayout, finishT, false /* applyResizingOffset */);
+                final SurfaceControl dividerLeash = mSplitLayout.getDividerLeash();
+                if (dividerLeash != null && dividerLeash.isValid()
+                        && mDividerVisible && !mKeyguardActive) {
+                    finishT.show(dividerLeash);
+                    finishT.setAlpha(dividerLeash, 1f);
+                }
+            } else {
+                final SurfaceControl.Transaction tmpT = mTransactionPool.acquire();
+                for (SplitDecorManager decor : decorManagers) {
+                    decor.onResized(tmpT, null);
+                }
+                tmpT.apply();
+                mTransactionPool.release(tmpT);
+            }
+            mSplitLayout.populateTouchZones();
+        });
+    }
+
+    private void clearAllStagesDensityOverrides(WindowContainerTransaction wct) {
+        if (!mSquareSplitEnhancementsEnabled) {
+            return;
+        }
+        if (enableFlexibleSplit()) {
+            mStageOrderOperator.getAllStages().forEach(
+                    stage -> stage.clearDensityAndScreenSizeOverrides(wct));
+        } else {
+            mMainStage.clearDensityAndScreenSizeOverrides(wct);
+            mSideStage.clearDensityAndScreenSizeOverrides(wct);
+        }
+        if (mSplitLayout != null) {
+            mSplitLayout.invalidateContentBounds();
+        }
+    }
+
+    private boolean hasEmptyActiveStage() {
+        if (enableFlexibleSplit()) {
+            return mStageOrderOperator.getActiveStages().stream()
+                    .anyMatch(s -> s.getChildCount() == 0);
+        }
+        return hasEmptyStage();
     }
 
     @Override
@@ -4868,6 +5277,9 @@ public class StageCoordinator extends StageCoordinatorAbstract {
         }
         if (mSplitLayout != null) {
             mSplitLayout.dump(pw, childPrefix);
+        }
+        if (mSquareSplitController != null) {
+            mSquareSplitController.dump(pw, childPrefix);
         }
         if (!mPausingTasks.isEmpty()) {
             pw.println(childPrefix + "mPausingTasks=" + mPausingTasks);
