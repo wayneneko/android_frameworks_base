@@ -210,10 +210,14 @@ public class SplitScreenUtils {
 
     /**
      * Returns whether we should allow split ratios to go offscreen or not. If the device is a phone
-     * or a foldable (either screen), we allow it.
+     * or a foldable (either screen), or has square split-screen enhancements enabled, we allow it.
      */
     public static boolean allowOffscreenRatios(Resources res) {
-        return Flags.enableFlexibleTwoAppSplit() && (!isLargeScreen(res) || isFoldable(res));
+        return Flags.enableFlexibleTwoAppSplit()
+                && (res.getBoolean(
+                        com.android.internal.R.bool.config_squareSplitEnhancementsEnabled)
+                        || !isLargeScreen(res)
+                        || isFoldable(res));
     }
 
     /**

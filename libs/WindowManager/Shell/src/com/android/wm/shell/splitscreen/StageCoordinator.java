@@ -1757,6 +1757,9 @@ public class StageCoordinator extends StageCoordinatorAbstract {
                     mSyncQueue.queue(wct);
                     mSyncQueue.runInSync(st -> {
                         mSplitLayout.updateStateWithCurrentPosition();
+                        if (mSquareSplitEnhancementsEnabled) {
+                            updateRecentTasksSplitPair();
+                        }
                         updateSurfaceBounds(mSplitLayout, st, false /* applyResizingOffset */);
                         mSplitLayout.populateTouchZones();
                         notifySplitAnimationStatus(false /*animationRunning*/);
@@ -3102,11 +3105,7 @@ public class StageCoordinator extends StageCoordinatorAbstract {
 
     @Override
     public void onRequestToggleCompactViewport() {
-        if (!mSquareSplitEnhancementsEnabled || mSplitLayout == null) {
-            return;
-        }
-        applyCompactViewportChange(!mSplitLayout.isCompactViewportEnabled(),
-                true /* persistPreference */);
+        // No-op in Plan B (native 416dpi zero-relaunch split; symmetric 68:32 / 32:68 presets).
     }
 
     private void onSquareSplitPreferencesChanged(
@@ -3118,9 +3117,6 @@ public class StageCoordinator extends StageCoordinatorAbstract {
         final boolean preferredLeftRight = mSquareSplitController.isLeftRightSplitPreferred();
         if (mSplitLayout.isLeftRightSplit() != preferredLeftRight) {
             toggleSplitOrientation(preferredLeftRight, false /* persistPreference */);
-        } else if (compactViewportChanged) {
-            applyCompactViewportChange(mSquareSplitController.isCompactViewportEnabled(),
-                    false /* persistPreference */);
         }
     }
 
@@ -3209,55 +3205,6 @@ public class StageCoordinator extends StageCoordinatorAbstract {
         sendOnBoundsChanged();
         updateRecentTasksSplitPair();
         runSquareResizeTransition(wct, decorManagers, "toggleSplitOrientation");
-    }
-
-    private void applyCompactViewportChange(boolean targetEnabled, boolean persistPreference) {
-        if (!mSquareSplitEnhancementsEnabled || mSplitLayout == null) {
-            return;
-        }
-        if (persistPreference && mSquareSplitController != null
-                && mSquareSplitController.isCompactViewportEnabled() == targetEnabled) {
-            return;
-        }
-        if (isSplitActive() && isSplitScreenVisible() && mSplitLayout.isLeftRightSplit()
-                && !canRunLiveSquareLayoutTransition()) {
-            ProtoLog.d(WM_SHELL_SPLIT_SCREEN,
-                    "applyCompactViewportChange: skipping due to in-flight animation/transition");
-            return;
-        }
-
-        if (persistPreference && mSquareSplitController != null) {
-            mSquareSplitController.setCompactViewportEnabled(targetEnabled);
-        }
-
-        mSplitLayout.invalidateContentBounds();
-        if (!isSplitActive() || !mSplitLayout.isLeftRightSplit()) {
-            return;
-        }
-        if (!isSplitScreenVisible()) {
-            final WindowContainerTransaction wct = new WindowContainerTransaction();
-            if (updateWindowBounds(mSplitLayout, wct)) {
-                mTaskOrganizer.applyTransaction(wct);
-            }
-            return;
-        }
-
-        final List<SplitDecorManager> decorManagers = new ArrayList<>();
-        showImmediateResizeVeils(decorManagers);
-        final WindowContainerTransaction wct = new WindowContainerTransaction();
-        final boolean changed = updateWindowBounds(mSplitLayout, wct);
-        if (!changed) {
-            final SurfaceControl.Transaction t = mTransactionPool.acquire();
-            for (SplitDecorManager decor : decorManagers) {
-                decor.releaseDecor(t);
-            }
-            t.apply();
-            mTransactionPool.release(t);
-            return;
-        }
-        sendOnBoundsChanged();
-        updateRecentTasksSplitPair();
-        runSquareResizeTransition(wct, decorManagers, "toggleCompactViewport");
     }
 
     private void showImmediateResizeVeils(List<SplitDecorManager> outDecorManagers) {
@@ -3432,6 +3379,9 @@ public class StageCoordinator extends StageCoordinatorAbstract {
                 mSideStage.onResized(t);
             }
             mTransactionPool.release(t);
+            if (mSquareSplitEnhancementsEnabled) {
+                updateRecentTasksSplitPair();
+            }
             return;
         }
         final List<SplitDecorManager> decorManagers;
@@ -3451,6 +3401,9 @@ public class StageCoordinator extends StageCoordinatorAbstract {
             }
         }
         sendOnBoundsChanged();
+        if (mSquareSplitEnhancementsEnabled) {
+            updateRecentTasksSplitPair();
+        }
         mSplitLayout.setDividerInteractive(false, false, "onSplitResizeStart");
         mSplitTransitions.startResizeTransition(wct, this, (aborted, finishT) -> {
             mSplitLayout.setDividerInteractive(true, false, "onSplitResizeConsumed");

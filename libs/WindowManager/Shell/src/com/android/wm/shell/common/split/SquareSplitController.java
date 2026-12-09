@@ -94,18 +94,15 @@ public class SquareSplitController {
     /** Monotonic generation incremented on every main-thread write or user switch. */
     private final AtomicLong mStateGeneration = new AtomicLong(0L);
 
-    // Cached per-user values accessed on @ShellMainThread for instant user-switch lookup.
+    // Cached per-user orientation accessed on @ShellMainThread for instant user-switch lookup.
     private final SparseIntArray mUserOrientationCache = new SparseIntArray();
-    private final SparseIntArray mUserCompactCache = new SparseIntArray();
 
     // Last self-written values accessed on @ShellBackgroundThread to suppress self-write echoes.
     private volatile int mLastSelfWrittenUserId = -1;
     private volatile int mLastSelfWrittenOrientation = -1;
-    private volatile int mLastSelfWrittenCompact = -1;
 
     private volatile int mCurrentUserId;
     private volatile boolean mIsLeftRightPreferred = true;
-    private volatile boolean mIsCompactViewportEnabled = true;
 
     private volatile boolean mObserverRegistered = false;
     @Nullable private PreferenceChangeListener mListener;
@@ -202,11 +199,11 @@ public class SquareSplitController {
     }
 
     /**
-     * Returns {@code true} if the current user has 360dp Compact Viewport enabled for Left/Right
-     * split (note: Top/Bottom split drops effective DPI to native without overwriting this toggle).
+     * Returns {@code false} under Plan B (native {@code 416dpi} zero-relaunch split with symmetric
+     * {@code 68:32} / {@code 32:68} ratio presets).
      */
     public boolean isCompactViewportEnabled() {
-        return mIsCompactViewportEnabled;
+        return false;
     }
 
     /** Registers the {@link StageCoordinator} listener for user/external preference updates. */
@@ -244,32 +241,11 @@ public class SquareSplitController {
     }
 
     /**
-     * Updates the current user's 360dp Compact Viewport preference in memory immediately on
-     * {@code @ShellMainThread} and persists asynchronously on {@code @ShellBackgroundThread}.
+     * No-op under Plan B: runtime stage {@code densityDpi} override is disabled in favor of native
+     * {@code 416dpi} zero-relaunch split and symmetric {@code 68:32} / {@code 32:68} presets.
      */
     public void setCompactViewportEnabled(boolean enabled) {
-        if (!mEnabled) {
-            return;
-        }
-        final int userId = mCurrentUserId;
-        final int rawValue = enabled ? COMPACT_VIEWPORT_ENABLED : COMPACT_VIEWPORT_DISABLED;
-        mIsCompactViewportEnabled = enabled;
-        mUserCompactCache.put(userId, rawValue);
-        mStateGeneration.incrementAndGet();
-
-        mBgExecutor.execute(() -> {
-            mLastSelfWrittenUserId = userId;
-            mLastSelfWrittenCompact = rawValue;
-            try {
-                Settings.Secure.putIntForUser(
-                        mContentResolver,
-                        Settings.Secure.SQUARE_SPLIT_COMPACT_VIEWPORT,
-                        rawValue,
-                        userId);
-            } catch (Exception e) {
-                Slog.w(TAG, "Failed to write square_split_compact_viewport for user " + userId, e);
-            }
-        });
+        // Intentionally no-op in Plan B.
     }
 
     /**
@@ -303,20 +279,15 @@ public class SquareSplitController {
         mCurrentUserId = newUserId;
         final long expectedGen = mStateGeneration.incrementAndGet();
 
-        // Apply cached user values immediately if previously loaded, while also refreshing from DB.
+        // Apply cached user orientation immediately if previously loaded, while refreshing from DB.
         final int cachedOriIdx = mUserOrientationCache.indexOfKey(newUserId);
-        final int cachedCompactIdx = mUserCompactCache.indexOfKey(newUserId);
-        if (cachedOriIdx >= 0 && cachedCompactIdx >= 0) {
+        if (cachedOriIdx >= 0) {
             final boolean newLeftRight =
                     mUserOrientationCache.valueAt(cachedOriIdx) == ORIENTATION_LEFT_RIGHT;
-            final boolean newCompact =
-                    mUserCompactCache.valueAt(cachedCompactIdx) != COMPACT_VIEWPORT_DISABLED;
             final boolean oriDiff = (newLeftRight != mIsLeftRightPreferred);
-            final boolean compactDiff = (newCompact != mIsCompactViewportEnabled);
             mIsLeftRightPreferred = newLeftRight;
-            mIsCompactViewportEnabled = newCompact;
-            if ((oriDiff || compactDiff) && mListener != null) {
-                mListener.onSquareSplitPreferencesChanged(oriDiff, compactDiff);
+            if (oriDiff && mListener != null) {
+                mListener.onSquareSplitPreferencesChanged(oriDiff, false /* compactChanged */);
             }
         }
 
@@ -335,15 +306,9 @@ public class SquareSplitController {
                 mObserverRegistered = false;
             }
             final Uri oriUri = Settings.Secure.getUriFor(Settings.Secure.SQUARE_SPLIT_ORIENTATION);
-            final Uri compactUri =
-                    Settings.Secure.getUriFor(Settings.Secure.SQUARE_SPLIT_COMPACT_VIEWPORT);
             if (oriUri != null) {
                 mContentResolver.registerContentObserver(
                         oriUri, false /* notifyForDescendants */, mSettingsObserver, userId);
-            }
-            if (compactUri != null) {
-                mContentResolver.registerContentObserver(
-                        compactUri, false /* notifyForDescendants */, mSettingsObserver, userId);
             }
             mObserverRegistered = true;
         } catch (Exception e) {
@@ -358,34 +323,24 @@ public class SquareSplitController {
         final int userId = mCurrentUserId;
         final long observedGen = mStateGeneration.get();
         final int oriVal = readOrientationForUser(userId);
-        final int compactVal = readCompactViewportForUser(userId);
 
         // Suppress self-write ContentObserver echoes right on @ShellBackgroundThread when the DB
-        // values match what we just persisted and already hold in memory.
+        // value matches what we just persisted and already hold in memory.
         final Uri oriUri = Settings.Secure.getUriFor(Settings.Secure.SQUARE_SPLIT_ORIENTATION);
-        final Uri compactUri =
-                Settings.Secure.getUriFor(Settings.Secure.SQUARE_SPLIT_COMPACT_VIEWPORT);
-        if (userId == mLastSelfWrittenUserId) {
-            if (oriUri != null && oriUri.equals(uri) && oriVal == mLastSelfWrittenOrientation
-                    && (oriVal == ORIENTATION_LEFT_RIGHT) == mIsLeftRightPreferred) {
-                return;
-            }
-            if (compactUri != null && compactUri.equals(uri)
-                    && compactVal == mLastSelfWrittenCompact
-                    && (compactVal != COMPACT_VIEWPORT_DISABLED) == mIsCompactViewportEnabled) {
-                return;
-            }
+        if (userId == mLastSelfWrittenUserId && oriUri != null && oriUri.equals(uri)
+                && oriVal == mLastSelfWrittenOrientation
+                && (oriVal == ORIENTATION_LEFT_RIGHT) == mIsLeftRightPreferred) {
+            return;
         }
 
         mMainExecutor.execute(
-                () -> applyLoadedSettingsOnMainThread(userId, observedGen, oriVal, compactVal));
+                () -> applyLoadedSettingsOnMainThread(userId, observedGen, oriVal));
     }
 
     private void loadUserSettingsOnBgThread(int userId, long expectedGen) {
         final int oriVal = readOrientationForUser(userId);
-        final int compactVal = readCompactViewportForUser(userId);
         mMainExecutor.execute(
-                () -> applyLoadedSettingsOnMainThread(userId, expectedGen, oriVal, compactVal));
+                () -> applyLoadedSettingsOnMainThread(userId, expectedGen, oriVal));
     }
 
     private int readOrientationForUser(int userId) {
@@ -403,40 +358,21 @@ public class SquareSplitController {
         }
     }
 
-    private int readCompactViewportForUser(int userId) {
-        try {
-            final int val = Settings.Secure.getIntForUser(
-                    mContentResolver,
-                    Settings.Secure.SQUARE_SPLIT_COMPACT_VIEWPORT,
-                    COMPACT_VIEWPORT_ENABLED,
-                    userId);
-            return val == COMPACT_VIEWPORT_DISABLED
-                    ? COMPACT_VIEWPORT_DISABLED : COMPACT_VIEWPORT_ENABLED;
-        } catch (Exception e) {
-            Slog.w(TAG, "Failed to read square_split_compact_viewport for user " + userId, e);
-            return COMPACT_VIEWPORT_ENABLED;
-        }
-    }
-
     private void applyLoadedSettingsOnMainThread(
-            int userId, long expectedGen, int oriVal, int compactVal) {
+            int userId, long expectedGen, int oriVal) {
         if (userId != mCurrentUserId || expectedGen != mStateGeneration.get()) {
             return;
         }
         mUserOrientationCache.put(userId, oriVal);
-        mUserCompactCache.put(userId, compactVal);
 
         final boolean newLeftRight = (oriVal == ORIENTATION_LEFT_RIGHT);
-        final boolean newCompact = (compactVal != COMPACT_VIEWPORT_DISABLED);
         final boolean oriChanged = (newLeftRight != mIsLeftRightPreferred);
-        final boolean compactChanged = (newCompact != mIsCompactViewportEnabled);
-        if (!oriChanged && !compactChanged) {
+        if (!oriChanged) {
             return;
         }
         mIsLeftRightPreferred = newLeftRight;
-        mIsCompactViewportEnabled = newCompact;
         if (mListener != null) {
-            mListener.onSquareSplitPreferencesChanged(oriChanged, compactChanged);
+            mListener.onSquareSplitPreferencesChanged(oriChanged, false /* compactChanged */);
         }
     }
 
@@ -448,6 +384,6 @@ public class SquareSplitController {
         pw.println(inner + "mTargetCompactSwDp=" + mTargetCompactSwDp);
         pw.println(inner + "mCurrentUserId=" + mCurrentUserId);
         pw.println(inner + "mIsLeftRightPreferred=" + mIsLeftRightPreferred);
-        pw.println(inner + "mIsCompactViewportEnabled=" + mIsCompactViewportEnabled);
+        pw.println(inner + "mIsCompactViewportEnabled=false");
     }
 }

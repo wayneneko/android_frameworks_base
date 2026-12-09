@@ -498,10 +498,18 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
         if (mResizeMenu != null && mResizeMenu.isShowing()) {
             float x = event.getX();
             float y = event.getY();
-            final boolean touchInside = mSplitLayout.isSquareSplitEnhancementsEnabled()
-                    ? mResizeMenu.isTouchInside(x, y)
-                    : (mResizeMenu.isTouchInside(x, y) || isTouchInView(mHandle, x, y));
-            if (touchInside) {
+            if (mSplitLayout.isSquareSplitEnhancementsEnabled()) {
+                if (mResizeMenu.isTouchInside(x, y)) {
+                    // Consume off-edge taps inside the capsule's 12dp forgiveness halo and keep the
+                    // capsule menu open without triggering DoubleTapListener single-tap dismissal.
+                    mResizeMenu.onCapsuleHaloTouch();
+                    return true;
+                } else {
+                    hideButtons();
+                    return false;
+                }
+            }
+            if (mResizeMenu.isTouchInside(x, y) || isTouchInView(mHandle, x, y)) {
                 // Let the touch proceed to buttons
             } else {
                 hideButtons();

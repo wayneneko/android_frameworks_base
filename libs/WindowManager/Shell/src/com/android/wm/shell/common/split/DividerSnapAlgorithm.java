@@ -53,6 +53,7 @@ public class DividerSnapAlgorithm {
 
     private static final int MIN_FLING_VELOCITY_DP_PER_SECOND = 400;
     private static final int MIN_DISMISS_VELOCITY_DP_PER_SECOND = 600;
+    private static final int SQUARE_ONSCREEN_FLING_VELOCITY_DP_PER_SECOND = 1400;
     private static final float SQUARE_LEFT_RIGHT_ASYMMETRIC_RATIO = 0.32f;
     private static final int SQUARE_FREE_SNAP_THRESHOLD_DP = 20;
 
@@ -84,6 +85,7 @@ public class DividerSnapAlgorithm {
 
     private final float mMinFlingVelocityPxPerSecond;
     private final float mMinDismissVelocityPxPerSecond;
+    private final float mSquareOnscreenFlingVelocityPxPerSecond;
     private final int mDisplayWidth;
     private final int mDisplayHeight;
     private final int mDividerSize;
@@ -169,6 +171,8 @@ public class DividerSnapAlgorithm {
                 MIN_FLING_VELOCITY_DP_PER_SECOND * res.getDisplayMetrics().density;
         mMinDismissVelocityPxPerSecond =
                 MIN_DISMISS_VELOCITY_DP_PER_SECOND * res.getDisplayMetrics().density;
+        mSquareOnscreenFlingVelocityPxPerSecond =
+                SQUARE_ONSCREEN_FLING_VELOCITY_DP_PER_SECOND * res.getDisplayMetrics().density;
         mDividerSize = dividerSize;
         mDisplayWidth = displayWidth;
         mDisplayHeight = displayHeight;
@@ -234,7 +238,15 @@ public class DividerSnapAlgorithm {
         if (position > mLastSplitTarget.position && velocity > mMinDismissVelocityPxPerSecond) {
             return mDismissEndTarget;
         }
-        if (Math.abs(velocity) < mMinFlingVelocityPxPerSecond) {
+        final boolean inSquareOnscreenZone = mSquareSplitEnhancementsEnabled
+                && isSecondSplitTargetAvailable()
+                && isSecondLastSplitTargetAvailable()
+                && position > mSecondSplitTarget.position
+                && position < mSecondLastSplitTarget.position;
+        final float minFlingVelocity = inSquareOnscreenZone
+                ? mSquareOnscreenFlingVelocityPxPerSecond
+                : mMinFlingVelocityPxPerSecond;
+        if (Math.abs(velocity) < minFlingVelocity) {
             return snap(position, hardToDismiss);
         }
         if (velocity < 0) {

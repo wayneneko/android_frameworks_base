@@ -106,15 +106,16 @@
     <dimen name="split_divider_corner_size">42dp</dimen>
 
     <!-- Square split-screen parallel-axis capsule menu dimensions -->
-    <dimen name="square_split_capsule_thickness">48dp</dimen>
-    <dimen name="square_split_capsule_corner_radius">24dp</dimen>
+    <dimen name="square_split_capsule_thickness">56dp</dimen>
+    <dimen name="square_split_capsule_corner_radius">28dp</dimen>
     <dimen name="square_split_capsule_stroke_width">1dp</dimen>
     <dimen name="square_split_capsule_elevation">4dp</dimen>
     <dimen name="square_split_capsule_shadow_padding">4dp</dimen>
+    <dimen name="square_split_capsule_touch_slop_padding">12dp</dimen>
     <dimen name="square_split_capsule_main_padding">6dp</dimen>
     <dimen name="square_split_capsule_cross_padding">4dp</dimen>
-    <dimen name="square_split_capsule_button_size">40dp</dimen>
-    <dimen name="square_split_capsule_button_icon_padding">8dp</dimen>
+    <dimen name="square_split_capsule_button_size">48dp</dimen>
+    <dimen name="square_split_capsule_button_icon_padding">12dp</dimen>
     <dimen name="square_split_capsule_button_gap">4dp</dimen>
     <dimen name="square_split_snap_match_tolerance">16dp</dimen>
 

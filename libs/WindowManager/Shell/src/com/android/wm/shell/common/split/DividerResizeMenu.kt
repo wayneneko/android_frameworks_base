@@ -25,6 +25,7 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Rect
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
@@ -81,10 +82,12 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
     private var mCapsuleButtonSize = 0
     private var mCapsuleButtonIconPadding = 0
     private var mCapsuleButtonGap = 0
+    private var mCapsuleTouchSlopPadding = 0
     private var mSnapTolerancePx = 0
     private var mVisibilityCallback: (() -> Unit)? = null
     private var mCurrentAnimator: AnimatorSet? = null
     private var mIsHiding = false
+    private var mConsumingHaloTouch = false
     private val mHideRunnable = Runnable { hide() }
 
     init {
@@ -156,6 +159,8 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
         mCapsuleButtonIconPadding =
             resources.getDimensionPixelSize(R.dimen.square_split_capsule_button_icon_padding)
         mCapsuleButtonGap = resources.getDimensionPixelSize(R.dimen.square_split_capsule_button_gap)
+        mCapsuleTouchSlopPadding =
+            resources.getDimensionPixelSize(R.dimen.square_split_capsule_touch_slop_padding)
         mSnapTolerancePx = resources.getDimensionPixelSize(R.dimen.square_split_snap_match_tolerance)
         capsuleContainer.elevation =
             resources.getDimensionPixelSize(R.dimen.square_split_capsule_elevation).toFloat()
@@ -262,6 +267,7 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
         mCurrentAnimator?.cancel()
         mCurrentAnimator = null
         mIsHiding = true
+        mConsumingHaloTouch = false
         ProtoLog.d(ShellProtoLogGroup.WM_SHELL_SPLIT_SCREEN, "Hiding DividerResizeMenu")
 
         val useCapsule = capsuleContainer.visibility == VISIBLE
@@ -311,6 +317,7 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
         mCurrentAnimator?.cancel()
         mCurrentAnimator = null
         mIsHiding = false
+        mConsumingHaloTouch = false
         isShowing = false
         capsuleContainer.visibility = GONE
         capsuleContainer.alpha = 0f
@@ -423,6 +430,42 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
         capsuleContainer.layoutParams = containerLp
     }
 
+    /**
+     * Resolves the 68:32 (L/R) or 16:9 (T/B) target with defensive fallback to [lastSplitTarget] if
+     * [secondLastSplitTarget] collapsed onto [middleTarget].
+     */
+    private fun resolveSecondLastPresetTarget(snapAlgorithm: DividerSnapAlgorithm?): SnapTarget? {
+        if (snapAlgorithm == null) return null
+        val middle = snapAlgorithm.middleTarget ?: return null
+        val secondLast = snapAlgorithm.secondLastSplitTarget
+        if (secondLast != null && secondLast !== middle) {
+            return secondLast
+        }
+        val last = snapAlgorithm.lastSplitTarget
+        if (last != null && last !== middle && last !== snapAlgorithm.dismissEndTarget) {
+            return last
+        }
+        return middle
+    }
+
+    /**
+     * Resolves the 32:68 (L/R) or 33:67 (T/B) target with defensive fallback to [firstSplitTarget]
+     * if [secondSplitTarget] collapsed onto [middleTarget].
+     */
+    private fun resolveSecondPresetTarget(snapAlgorithm: DividerSnapAlgorithm?): SnapTarget? {
+        if (snapAlgorithm == null) return null
+        val middle = snapAlgorithm.middleTarget ?: return null
+        val second = snapAlgorithm.secondSplitTarget
+        if (second != null && second !== middle) {
+            return second
+        }
+        val first = snapAlgorithm.firstSplitTarget
+        if (first != null && first !== middle && first !== snapAlgorithm.dismissStartTarget) {
+            return first
+        }
+        return middle
+    }
+
     private fun updateSquareCapsuleButtons(layout: SplitLayout) {
         val isLeftRightSplit = layout.isLeftRightSplit
         ensureSquareCapsuleLayout(isLeftRightSplit)
@@ -430,8 +473,19 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
         val position = layout.dividerPosition
         val snapAlgorithm = layout.mDividerSnapAlgorithm
         val middleTarget = snapAlgorithm?.middleTarget
-        val secondLastTarget = snapAlgorithm?.secondLastSplitTarget ?: middleTarget
-        val secondTarget = snapAlgorithm?.secondSplitTarget ?: middleTarget
+        val secondLastTarget = resolveSecondLastPresetTarget(snapAlgorithm)
+        val secondTarget = resolveSecondPresetTarget(snapAlgorithm)
+
+        val isAtSecondLast =
+            secondLastTarget != null &&
+                middleTarget != null &&
+                secondLastTarget !== middleTarget &&
+                abs(position - secondLastTarget.position) <= mSnapTolerancePx
+        val isAtSecond =
+            secondTarget != null &&
+                middleTarget != null &&
+                secondTarget !== middleTarget &&
+                abs(position - secondTarget.position) <= mSnapTolerancePx
 
         if (isLeftRightSplit) {
             configureCapsuleButton(
@@ -448,31 +502,23 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
                 descriptionRes = R.string.square_split_action_swap_left_right,
                 isActive = false,
             )
-            val compactActive = layout.isCompactViewportEnabled()
             configureCapsuleButton(
                 index = 2,
                 button = thirdActionButton,
-                iconRes = R.drawable.ic_square_split_compact_viewport,
+                iconRes = R.drawable.ic_square_split_ratio_68_32,
                 descriptionRes =
-                    if (compactActive) R.string.square_split_action_compact_viewport_on
-                    else R.string.square_split_action_compact_viewport_off,
-                isActive = compactActive,
+                    if (isAtSecondLast) R.string.square_split_action_snap_68_32_active
+                    else R.string.square_split_action_snap_68_32,
+                isActive = isAtSecondLast,
             )
-            val isNearMiddle =
-                middleTarget != null && abs(position - middleTarget.position) <= mSnapTolerancePx
-            val isAt68_32 =
-                secondLastTarget != null &&
-                    middleTarget != null &&
-                    secondLastTarget !== middleTarget &&
-                    abs(position - secondLastTarget.position) <= mSnapTolerancePx
             configureCapsuleButton(
                 index = 3,
                 button = fourthActionButton,
-                iconRes = R.drawable.ic_square_split_ratio_68_32,
+                iconRes = R.drawable.ic_square_split_ratio_32_68,
                 descriptionRes =
-                    if (isNearMiddle) R.string.square_split_action_snap_68_32
-                    else R.string.square_split_action_reset_50_50,
-                isActive = isAt68_32,
+                    if (isAtSecond) R.string.square_split_action_snap_32_68_active
+                    else R.string.square_split_action_snap_32_68,
+                isActive = isAtSecond,
             )
         } else {
             configureCapsuleButton(
@@ -489,33 +535,23 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
                 descriptionRes = R.string.square_split_action_swap_top_bottom,
                 isActive = false,
             )
-            val isAtVideoTarget =
-                secondLastTarget != null &&
-                    middleTarget != null &&
-                    secondLastTarget !== middleTarget &&
-                    abs(position - secondLastTarget.position) <= mSnapTolerancePx
             configureCapsuleButton(
                 index = 2,
                 button = thirdActionButton,
                 iconRes = R.drawable.ic_square_split_video_16_9,
                 descriptionRes =
-                    if (isAtVideoTarget) R.string.square_split_action_video_16_9_active
+                    if (isAtSecondLast) R.string.square_split_action_video_16_9_active
                     else R.string.square_split_action_video_16_9,
-                isActive = isAtVideoTarget,
+                isActive = isAtSecondLast,
             )
-            val isAtRefTarget =
-                secondTarget != null &&
-                    middleTarget != null &&
-                    secondTarget !== middleTarget &&
-                    abs(position - secondTarget.position) <= mSnapTolerancePx
             configureCapsuleButton(
                 index = 3,
                 button = fourthActionButton,
                 iconRes = R.drawable.ic_square_split_ratio_33_67,
                 descriptionRes =
-                    if (isAtRefTarget) R.string.square_split_action_ref_33_67_active
+                    if (isAtSecond) R.string.square_split_action_ref_33_67_active
                     else R.string.square_split_action_ref_33_67,
-                isActive = isAtRefTarget,
+                isActive = isAtSecond,
             )
         }
     }
@@ -572,50 +608,45 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
         layout.onDoubleTappedDivider()
     }
 
+    /**
+     * Button 3: Left-Wide `68:32` in Left/Right split, or Top `16:9` full-width video in Top/Bottom
+     * split (`secondLastSplitTarget` <-> `middleTarget`).
+     */
     private fun onThirdActionButtonClicked() {
         if (mIsHiding) return
         val layout = mSplitLayout ?: return
-        if (layout.isLeftRightSplit) {
-            hideImmediate()
-            layout.onRequestToggleCompactViewport()
-        } else {
-            val snapAlgorithm = layout.mDividerSnapAlgorithm ?: return
-            val middleTarget = snapAlgorithm.middleTarget ?: return
-            val videoTarget = snapAlgorithm.secondLastSplitTarget ?: middleTarget
-            val position = layout.dividerPosition
-            val isAtVideoTarget =
-                videoTarget !== middleTarget &&
-                    abs(position - videoTarget.position) <= mSnapTolerancePx
-            val target = if (isAtVideoTarget) middleTarget else videoTarget
-            hide()
-            layout.snapToTarget(position, target)
-        }
+        val snapAlgorithm = layout.mDividerSnapAlgorithm ?: return
+        val middleTarget = snapAlgorithm.middleTarget ?: return
+        val presetTarget = resolveSecondLastPresetTarget(snapAlgorithm) ?: middleTarget
+        val position = layout.dividerPosition
+        val isAtPreset =
+            presetTarget !== middleTarget &&
+                abs(position - presetTarget.position) <= mSnapTolerancePx
+        val target = if (isAtPreset) middleTarget else presetTarget
+        hide()
+        layout.snapToTarget(position, target)
     }
 
+    /**
+     * Button 4: Right-Wide `32:68` in Left/Right split, or Top `33:67` reference in Top/Bottom
+     * split (`secondSplitTarget` <-> `middleTarget`).
+     */
     private fun onFourthActionButtonClicked() {
         if (mIsHiding) return
         val layout = mSplitLayout ?: return
         val snapAlgorithm = layout.mDividerSnapAlgorithm ?: return
         val middleTarget = snapAlgorithm.middleTarget ?: return
+        val presetTarget = resolveSecondPresetTarget(snapAlgorithm) ?: middleTarget
         val position = layout.dividerPosition
-        if (layout.isLeftRightSplit) {
-            val asymmetricTarget = snapAlgorithm.secondLastSplitTarget ?: middleTarget
-            val isNearMiddle = abs(position - middleTarget.position) <= mSnapTolerancePx
-            val target = if (isNearMiddle) asymmetricTarget else middleTarget
-            hide()
-            layout.snapToTarget(position, target)
-        } else {
-            val refTarget = snapAlgorithm.secondSplitTarget ?: middleTarget
-            val isAtRefTarget =
-                refTarget !== middleTarget &&
-                    abs(position - refTarget.position) <= mSnapTolerancePx
-            val target = if (isAtRefTarget) middleTarget else refTarget
-            hide()
-            layout.snapToTarget(position, target)
-        }
+        val isAtPreset =
+            presetTarget !== middleTarget &&
+                abs(position - presetTarget.position) <= mSnapTolerancePx
+        val target = if (isAtPreset) middleTarget else presetTarget
+        hide()
+        layout.snapToTarget(position, target)
     }
 
-    /** Returns the parallel-axis capsule touch width in pixels. */
+    /** Returns the parallel-axis capsule touch width in pixels (including 12dp forgiveness halo). */
     fun getCapsuleTouchWidth(): Int {
         val layout = mSplitLayout ?: return 0
         val expectedLength =
@@ -623,10 +654,10 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
                 CAPSULE_BUTTON_COUNT * mCapsuleButtonSize +
                 (CAPSULE_BUTTON_COUNT - 1) * mCapsuleButtonGap
         val expectedWidth = if (layout.isLeftRightSplit) mCapsuleThickness else expectedLength
-        return maxOf(capsuleContainer.width, expectedWidth)
+        return maxOf(capsuleContainer.width, expectedWidth) + 2 * mCapsuleTouchSlopPadding
     }
 
-    /** Returns the parallel-axis capsule touch height in pixels. */
+    /** Returns the parallel-axis capsule touch height in pixels (including 12dp forgiveness halo). */
     fun getCapsuleTouchHeight(): Int {
         val layout = mSplitLayout ?: return 0
         val expectedLength =
@@ -634,10 +665,13 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
                 CAPSULE_BUTTON_COUNT * mCapsuleButtonSize +
                 (CAPSULE_BUTTON_COUNT - 1) * mCapsuleButtonGap
         val expectedHeight = if (layout.isLeftRightSplit) expectedLength else mCapsuleThickness
-        return maxOf(capsuleContainer.height, expectedHeight)
+        return maxOf(capsuleContainer.height, expectedHeight) + 2 * mCapsuleTouchSlopPadding
     }
 
-    /** Unions the actual laid-out capsule container bounds in [rootView] coordinates into [outRect]. */
+    /**
+     * Unions the laid-out capsule container bounds (expanded by [mCapsuleTouchSlopPadding]) in
+     * [rootView] coordinates into [outRect].
+     */
     fun unionCapsuleBoundsInRoot(rootView: View, outRect: Rect) {
         if (!isShowing || capsuleContainer.visibility != VISIBLE) return
         if (capsuleContainer.width <= 0 || capsuleContainer.height <= 0) return
@@ -650,13 +684,56 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
             current = current.parent as? View
         }
         if (current === rootView) {
-            outRect.union(
-                offsetX,
-                offsetY,
-                offsetX + capsuleContainer.width,
-                offsetY + capsuleContainer.height,
-            )
+            val left = (offsetX - mCapsuleTouchSlopPadding).coerceAtLeast(0)
+            val top = (offsetY - mCapsuleTouchSlopPadding).coerceAtLeast(0)
+            val right =
+                (offsetX + capsuleContainer.width + mCapsuleTouchSlopPadding)
+                    .coerceAtMost(rootView.width)
+            val bottom =
+                (offsetY + capsuleContainer.height + mCapsuleTouchSlopPadding)
+                    .coerceAtMost(rootView.height)
+            if (left < right && top < bottom) {
+                outRect.union(left, top, right, bottom)
+            }
         }
+    }
+
+    /** Resets the auto-hide timer when a tap lands inside the capsule forgiveness halo. */
+    fun onCapsuleHaloTouch() {
+        if (isShowing) {
+            resetHideTimer()
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!isShowing || !isSquareCapsuleEnabled()) {
+            mConsumingHaloTouch = false
+            return super.onTouchEvent(event)
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (isTouchInside(event.x, event.y)) {
+                    mConsumingHaloTouch = true
+                    resetHideTimer()
+                    return true
+                }
+                mConsumingHaloTouch = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (mConsumingHaloTouch) {
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+                if (mConsumingHaloTouch) {
+                    mConsumingHaloTouch = false
+                    resetHideTimer()
+                    return true
+                }
+            }
+        }
+        return super.onTouchEvent(event)
     }
 
     private fun updateButtonIcon(
@@ -704,23 +781,27 @@ class DividerResizeMenu(context: Context) : FrameLayout(context) {
     }
 
     /**
-     * Checks if the given window-relative coordinates fall within the bounds of the visible menu.
+     * Checks if the given window-relative coordinates fall within the bounds of the visible menu
+     * (including the 12dp touch-slop forgiveness halo in square capsule mode).
      *
      * @param x The window-relative X coordinate.
      * @param y The window-relative Y coordinate.
-     * @return `true` if the touch is inside the capsule container (or AOSP menu buttons).
+     * @return `true` if the touch is inside the capsule container/halo (or AOSP menu buttons).
      */
     fun isTouchInside(x: Float, y: Float): Boolean {
         if (!isShowing) return false
         if (isSquareCapsuleEnabled()) {
-            return isTouchInView(capsuleContainer, x, y)
+            return isTouchInView(capsuleContainer, x, y, mCapsuleTouchSlopPadding)
         }
-        return isTouchInView(prevButton, x, y) || isTouchInView(nextButton, x, y)
+        return isTouchInView(prevButton, x, y, 0) || isTouchInView(nextButton, x, y, 0)
     }
 
-    private fun isTouchInView(view: View?, x: Float, y: Float): Boolean {
+    private fun isTouchInView(view: View?, x: Float, y: Float, slopPx: Int): Boolean {
         if (view == null || view.visibility != VISIBLE) return false
         view.getGlobalVisibleRect(mTempRect)
+        if (slopPx > 0) {
+            mTempRect.inset(-slopPx, -slopPx)
+        }
         return mTempRect.contains(x.toInt(), y.toInt())
     }
 
