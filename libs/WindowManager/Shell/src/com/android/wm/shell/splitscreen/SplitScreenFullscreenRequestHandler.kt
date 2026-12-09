@@ -168,7 +168,10 @@ class SplitScreenFullscreenRequestHandler(
 
         @SuppressLint("WrongConstant")
         val restoreSnapPosition =
-            if (restorableState.originalSnapPosition == SplitScreenConstants.SNAP_TO_NONE) {
+            if (
+                !stageCoordinator.isSquareSplitEnhancementsEnabled() &&
+                    restorableState.originalSnapPosition == SplitScreenConstants.SNAP_TO_NONE
+            ) {
                 SplitScreenConstants.SNAP_TO_2_50_50
             } else {
                 restorableState.originalSnapPosition

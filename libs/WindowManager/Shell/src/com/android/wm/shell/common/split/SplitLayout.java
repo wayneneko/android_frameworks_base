@@ -230,6 +230,7 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
     private final boolean mSquareSplitEnhancementsEnabled;
     private int mCompactDpi = Configuration.DENSITY_DPI_UNDEFINED;
     private int mLastAppliedStageDpi = Configuration.DENSITY_DPI_UNDEFINED;
+    private float mLastCustomDividerFraction = 0.5f;
 
     public SplitLayout(String windowName, Context context, Configuration configuration,
             SplitLayoutHandler splitLayoutHandler,
@@ -667,6 +668,7 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         SnapTarget newSnapTarget = mDividerSnapAlgorithm.calculateNonDismissingSnapTarget(
                 estimatedPosition);
         mDividerPosition = newSnapTarget.position;
+        recordCustomDividerFraction(mDividerPosition);
         updateBounds(mDividerPosition);
         mSplitState.set(newSnapTarget.snapPosition);
     }
@@ -871,9 +873,26 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
 
     void setDividerPosition(int position, boolean applyLayoutChange) {
         mDividerPosition = position;
+        recordCustomDividerFraction(mDividerPosition);
         updateBounds(mDividerPosition);
         if (applyLayoutChange) {
             mSplitLayoutHandler.onLayoutSizeChanged(this);
+        }
+    }
+
+    private void recordCustomDividerFraction(int position) {
+        if (!mSquareSplitEnhancementsEnabled || mDividerSnapAlgorithm == null) {
+            return;
+        }
+        final int minPos = mDividerSnapAlgorithm.getFirstSplitTarget().position;
+        final int maxPos = mDividerSnapAlgorithm.getLastSplitTarget().position;
+        if (position < minPos || position > maxPos) {
+            return;
+        }
+        final int totalSpan = mIsLeftRightSplit ? mRootBounds.width() : mRootBounds.height();
+        if (totalSpan > 0) {
+            mLastCustomDividerFraction =
+                    Math.min(1f, Math.max(0f, (float) position / (float) totalSpan));
         }
     }
 
@@ -883,9 +902,16 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
      */
     public void setDivideRatio(@PersistentSnapPosition int snapPosition) {
         if (mSquareSplitEnhancementsEnabled
-                && snapPosition == SplitScreenConstants.SNAP_TO_NONE
-                && calculateCurrentSnapPosition() == SplitScreenConstants.SNAP_TO_NONE) {
-            setDividerPosition(mDividerPosition, false /* applyLayoutChange */);
+                && snapPosition == SplitScreenConstants.SNAP_TO_NONE) {
+            final int totalSpan = mIsLeftRightSplit ? mRootBounds.width() : mRootBounds.height();
+            final int minPos = mDividerSnapAlgorithm.getFirstSplitTarget().position;
+            final int maxPos = mDividerSnapAlgorithm.getLastSplitTarget().position;
+            final int restoredPos = totalSpan > 0
+                    ? Math.min(maxPos, Math.max(minPos,
+                            Math.round(mLastCustomDividerFraction * totalSpan)))
+                    : mDividerSnapAlgorithm.getMiddleTarget().position;
+            setDividerPosition(restoredPos, false /* applyLayoutChange */);
+            mSplitState.set(calculateCurrentSnapPosition());
             return;
         }
         final SnapTarget snapTarget = mDividerSnapAlgorithm.findSnapTarget(
@@ -945,8 +971,8 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
             default:
                 flingDividerPosition(currentPosition, snapTarget.position, duration, interpolator,
                         () -> {
-                            setDividerPosition(snapTarget.position, true /* applyLayoutChange */);
                             mSplitState.set(snapTarget.snapPosition);
+                            setDividerPosition(snapTarget.position, true /* applyLayoutChange */);
                         });
                 break;
         }
@@ -1042,8 +1068,8 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         final int pos = target.position;
         flingDividerPosition(getDividerPosition(), pos, FLING_ENTER_DURATION, FAST_OUT_SLOW_IN,
                 () -> {
-                    setDividerPosition(pos, true /* applyLayoutChange */);
                     mSplitState.set(target.snapPosition);
+                    setDividerPosition(pos, true /* applyLayoutChange */);
                     if (finishCallback != null) {
                         finishCallback.run();
                     }
@@ -1212,6 +1238,7 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
             @Override
             public void onAnimationEnd(Animator animation) {
                 mDividerPosition = dividerPos;
+                recordCustomDividerFraction(mDividerPosition);
                 updateBounds(mDividerPosition);
                 finishCallback.accept(insets);
                 mInteractionJankMonitor.end(CUJ_SPLIT_SCREEN_DOUBLE_TAP_DIVIDER);
@@ -1422,13 +1449,11 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
     }
 
     /**
-     * Returns {@code true} when the user's 360dp dual-phone compact viewport preference is enabled.
+     * Returns {@code false} under Plan B (native {@code 416dpi} zero-relaunch split with symmetric
+     * {@code 68:32} / {@code 32:68} ratio presets).
      */
     public boolean isCompactViewportEnabled() {
-        if (!mSquareSplitEnhancementsEnabled) {
-            return false;
-        }
-        return mSquareSplitController == null || mSquareSplitController.isCompactViewportEnabled();
+        return false;
     }
 
     /** Requests an in-place toggle between Left/Right and Top/Bottom split orientations. */
@@ -1439,20 +1464,17 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         mSplitLayoutHandler.onRequestToggleSplitOrientation();
     }
 
-    /** Requests a live toggle of 360dp dual-phone compact viewport mode in Left/Right split. */
+    /** No-op stub preserved for binary/source compatibility under Plan B. */
     public void onRequestToggleCompactViewport() {
-        if (!mSquareSplitEnhancementsEnabled) {
-            return;
-        }
-        mSplitLayoutHandler.onRequestToggleCompactViewport();
+        // Intentionally no-op in Plan B (native 416dpi zero-relaunch split).
     }
 
-    /** Returns the effective stage densityDpi override for the current orientation and toggle. */
+    /**
+     * Returns {@link Configuration#DENSITY_DPI_UNDEFINED} under Plan B so split stages run at
+     * native display density with zero {@code CONFIG_DENSITY} activity restarts.
+     */
     public int getEffectiveStageDpi() {
-        if (!mSquareSplitEnhancementsEnabled || !mIsLeftRightSplit || !isCompactViewportEnabled()) {
-            return Configuration.DENSITY_DPI_UNDEFINED;
-        }
-        return mCompactDpi;
+        return Configuration.DENSITY_DPI_UNDEFINED;
     }
 
     /** Cleanly resets IME offset state and restores divider interactivity prior to axis flip. */
@@ -1485,6 +1507,7 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         mDividerPosition = target != null
                 ? target.position
                 : mDividerSnapAlgorithm.getMiddleTarget().position;
+        recordCustomDividerFraction(mDividerPosition);
         updateBounds(mDividerPosition);
         mSplitState.set(target != null
                 ? target.snapPosition : SplitScreenConstants.SNAP_TO_2_50_50);
@@ -1740,6 +1763,7 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         pw.println(innerPrefix + "mFreezeDividerWindow=" + mFreezeDividerWindow);
         pw.println(innerPrefix + "mDimNonImeSide=" + mDimNonImeSide);
         pw.println(innerPrefix + "mDividerPosition=" + mDividerPosition);
+        pw.println(innerPrefix + "mLastCustomDividerFraction=" + mLastCustomDividerFraction);
         pw.println(innerPrefix + "mSquareSplitEnhancementsEnabled="
                 + mSquareSplitEnhancementsEnabled);
         pw.println(innerPrefix + "mCompactDpi=" + mCompactDpi);

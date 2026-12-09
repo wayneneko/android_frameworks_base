@@ -150,7 +150,10 @@ public final class SplitWindowManager extends WindowlessWindowManager {
                     .getDimensionPixelSize(R.dimen.square_split_capsule_thickness);
             int capsuleShadowPadding = mContext.getResources()
                     .getDimensionPixelSize(R.dimen.square_split_capsule_shadow_padding);
-            requiredThickness = capsuleThickness + 2 * capsuleShadowPadding;
+            int capsuleTouchSlop = mContext.getResources()
+                    .getDimensionPixelSize(R.dimen.square_split_capsule_touch_slop_padding);
+            requiredThickness = capsuleThickness
+                    + 2 * Math.max(capsuleShadowPadding, capsuleTouchSlop);
         } else {
             int buttonSize = mContext.getResources()
                     .getDimensionPixelSize(R.dimen.split_divider_button_size);
