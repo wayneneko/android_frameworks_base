@@ -105,6 +105,19 @@
     <dimen name="split_divider_bar_width">10dp</dimen>
     <dimen name="split_divider_corner_size">42dp</dimen>
 
+    <!-- Square split-screen parallel-axis capsule menu dimensions -->
+    <dimen name="square_split_capsule_thickness">48dp</dimen>
+    <dimen name="square_split_capsule_corner_radius">24dp</dimen>
+    <dimen name="square_split_capsule_stroke_width">1dp</dimen>
+    <dimen name="square_split_capsule_elevation">4dp</dimen>
+    <dimen name="square_split_capsule_shadow_padding">4dp</dimen>
+    <dimen name="square_split_capsule_main_padding">6dp</dimen>
+    <dimen name="square_split_capsule_cross_padding">4dp</dimen>
+    <dimen name="square_split_capsule_button_size">40dp</dimen>
+    <dimen name="square_split_capsule_button_icon_padding">8dp</dimen>
+    <dimen name="square_split_capsule_button_gap">4dp</dimen>
+    <dimen name="square_split_snap_match_tolerance">16dp</dimen>
+
     <!-- The distance from the edge of the screen to invoke splitscreen when the user is dragging
          an intent that can be launched into split. -->
     <dimen name="drag_launchable_intent_edge_margin">48dp</dimen>

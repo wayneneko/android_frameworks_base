@@ -54,6 +54,7 @@ import android.content.res.Resources;
 import android.graphics.Insets;
 import android.graphics.Rect;
 import android.os.Handler;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
 import android.view.InsetsController;
@@ -170,6 +171,7 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
 
     private final Rect mTempRect = new Rect();
     private final Rect mTempRect2 = new Rect();
+    private final Rect mTempStableBounds = new Rect();
     private final Rect mRootBounds = new Rect();
     private final Rect mDividerBounds = new Rect();
     /**
@@ -224,6 +226,10 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
     private ValueAnimator mDividerFlingAnimator;
     private AnimatorSet mSwapAnimator;
     private boolean mRecentsAnimating;
+    @Nullable private final SquareSplitController mSquareSplitController;
+    private final boolean mSquareSplitEnhancementsEnabled;
+    private int mCompactDpi = Configuration.DENSITY_DPI_UNDEFINED;
+    private int mLastAppliedStageDpi = Configuration.DENSITY_DPI_UNDEFINED;
 
     public SplitLayout(String windowName, Context context, Configuration configuration,
             SplitLayoutHandler splitLayoutHandler,
@@ -232,6 +238,20 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
             ShellTaskOrganizer taskOrganizer, int parallaxType, SplitState splitState,
             @ShellMainThread Handler handler, SplitStatusBarHider statusBarHider,
             DesktopState desktopState, MSDLPlayer msdlPlayer) {
+        this(windowName, context, configuration, splitLayoutHandler, parentContainerCallbacks,
+                displayController, displayImeController, taskOrganizer, parallaxType, splitState,
+                handler, statusBarHider, desktopState, msdlPlayer,
+                null /* squareSplitController */);
+    }
+
+    public SplitLayout(String windowName, Context context, Configuration configuration,
+            SplitLayoutHandler splitLayoutHandler,
+            ParentContainerCallbacks parentContainerCallbacks,
+            DisplayController displayController, DisplayImeController displayImeController,
+            ShellTaskOrganizer taskOrganizer, int parallaxType, SplitState splitState,
+            @ShellMainThread Handler handler, SplitStatusBarHider statusBarHider,
+            DesktopState desktopState, MSDLPlayer msdlPlayer,
+            @Nullable SquareSplitController squareSplitController) {
         mHandler = handler;
         mStatusBarHider = statusBarHider;
         mContext = context.createConfigurationContext(configuration);
@@ -251,16 +271,20 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         mSplitState = splitState;
         mDesktopState = desktopState;
         mMSDLPlayer = msdlPlayer;
+        mSquareSplitController = squareSplitController;
 
         final Resources res = mContext.getResources();
+        mSquareSplitEnhancementsEnabled = squareSplitController != null
+                ? squareSplitController.isEnabled()
+                : res.getBoolean(com.android.internal.R.bool.config_squareSplitEnhancementsEnabled);
         mDimNonImeSide = res.getBoolean(R.bool.config_dimNonImeAttachedSide);
         mAllowLeftRightSplitInPortrait = SplitScreenUtils.allowLeftRightSplitInPortrait(res);
-        mIsLeftRightSplit = SplitScreenUtils.isLeftRightSplit(mAllowLeftRightSplitInPortrait,
-                configuration, DEFAULT_DISPLAY);
+        mIsLeftRightSplit = resolveIsLeftRightSplit(configuration, DEFAULT_DISPLAY);
         statusBarHider.onLeftRightSplitUpdated(mIsLeftRightSplit);
         updateDividerConfig(mContext);
 
         mRootBounds.set(configuration.windowConfiguration.getBounds());
+        refreshCompactDpi();
         updateLayouts();
         mInteractionJankMonitor = InteractionJankMonitor.getInstance();
         resetDividerPosition();
@@ -573,13 +597,13 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         mDensity = density;
         mUiMode = uiMode;
         mIsLargeScreen = SplitScreenUtils.isLargeScreen(configuration);
-        mIsLeftRightSplit = SplitScreenUtils.isLeftRightSplit(mAllowLeftRightSplitInPortrait,
-                configuration, displayId);
+        mIsLeftRightSplit = resolveIsLeftRightSplit(configuration, displayId);
         mStatusBarHider.onLeftRightSplitUpdated(mIsLeftRightSplit);
         mStatusBarHider.onFoldStateChanged(isFoldable(mContext.getResources()) &&
                 !mIsLargeScreen);
-        updateLayouts();
         updateDividerConfig(mContext);
+        refreshCompactDpi();
+        updateLayouts();
         initDividerPosition(mTempRect, wasLeftRightSplit);
         updateInvisibleRect();
         return true;
@@ -598,15 +622,20 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         }
 
         // We only need new bounds here, other configuration should be update later.
-        final boolean wasLeftRightSplit = SplitScreenUtils.isLeftRightSplit(
-                mAllowLeftRightSplitInPortrait, mIsLargeScreen,
-                mRootBounds.width() >= mRootBounds.height(), DEFAULT_DISPLAY);
+        final boolean wasLeftRightSplit = mSquareSplitEnhancementsEnabled
+                ? mIsLeftRightSplit
+                : SplitScreenUtils.isLeftRightSplit(
+                        mAllowLeftRightSplitInPortrait, mIsLargeScreen,
+                        mRootBounds.width() >= mRootBounds.height(), DEFAULT_DISPLAY);
         mTempRect.set(mRootBounds);
         mRootBounds.set(tmpRect);
-        mIsLeftRightSplit = SplitScreenUtils.isLeftRightSplit(mAllowLeftRightSplitInPortrait,
-                mIsLargeScreen, mRootBounds.width() >= mRootBounds.height(),
-                DEFAULT_DISPLAY);
+        if (!mSquareSplitEnhancementsEnabled || mContext.getDisplayId() != DEFAULT_DISPLAY) {
+            mIsLeftRightSplit = SplitScreenUtils.isLeftRightSplit(mAllowLeftRightSplitInPortrait,
+                    mIsLargeScreen, mRootBounds.width() >= mRootBounds.height(),
+                    DEFAULT_DISPLAY);
+        }
         mStatusBarHider.onLeftRightSplitUpdated(mIsLeftRightSplit);
+        refreshCompactDpi();
 
         updateLayouts();
         initDividerPosition(mTempRect, wasLeftRightSplit);
@@ -853,6 +882,12 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
      * to middle position if the provided SnapTarget is not supported.
      */
     public void setDivideRatio(@PersistentSnapPosition int snapPosition) {
+        if (mSquareSplitEnhancementsEnabled
+                && snapPosition == SplitScreenConstants.SNAP_TO_NONE
+                && calculateCurrentSnapPosition() == SplitScreenConstants.SNAP_TO_NONE) {
+            setDividerPosition(mDividerPosition, false /* applyLayoutChange */);
+            return;
+        }
         final SnapTarget snapTarget = mDividerSnapAlgorithm.findSnapTarget(
                 snapPosition);
 
@@ -868,8 +903,14 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         updateBounds(mDividerPosition);
         mWinToken1 = null;
         mWinToken2 = null;
+        invalidateContentBounds();
+    }
+
+    /** Clears cached stage content bounds and applied stage DPI to force a full WCT update. */
+    public void invalidateContentBounds() {
         getTopLeftContentBounds().setEmpty();
         getBottomRightContentBounds().setEmpty();
+        mLastAppliedStageDpi = Configuration.DENSITY_DPI_UNDEFINED;
     }
 
     /**
@@ -961,7 +1002,8 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
 
         // Get new DividerSnapAlgorithm
 
-        final Rect insets = getDisplayStableInsets(mContext);
+        final Rect insets = new Rect(getDisplayStableInsets(mContext));
+        final int realStatusBarInsetTop = insets.top;
 
         // Make split axis insets value same as the larger one to avoid bounds1 and bounds2
         // have difference for avoiding size-compat mode when switching unresizable apps in
@@ -980,7 +1022,10 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
                 insets,
                 mPinnedTaskbarInsets.toRect(),
                 mIsLeftRightSplit ? DOCKED_LEFT : DOCKED_TOP /* dockSide */,
-                mContext.getDisplay().getDisplayId());
+                mContext.getDisplay().getDisplayId(),
+                false /* isMinimizedMode */,
+                true /* isHomeResizable */,
+                realStatusBarInsetTop);
     }
 
     /** Fling divider from current position to end or start position then exit */
@@ -1371,6 +1416,127 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         return mIsLeftRightSplit;
     }
 
+    /** Returns {@code true} when square split-screen enhancements are enabled via RRO. */
+    public boolean isSquareSplitEnhancementsEnabled() {
+        return mSquareSplitEnhancementsEnabled;
+    }
+
+    /**
+     * Returns {@code true} when the user's 360dp dual-phone compact viewport preference is enabled.
+     */
+    public boolean isCompactViewportEnabled() {
+        if (!mSquareSplitEnhancementsEnabled) {
+            return false;
+        }
+        return mSquareSplitController == null || mSquareSplitController.isCompactViewportEnabled();
+    }
+
+    /** Requests an in-place toggle between Left/Right and Top/Bottom split orientations. */
+    public void onRequestToggleSplitOrientation() {
+        if (!mSquareSplitEnhancementsEnabled) {
+            return;
+        }
+        mSplitLayoutHandler.onRequestToggleSplitOrientation();
+    }
+
+    /** Requests a live toggle of 360dp dual-phone compact viewport mode in Left/Right split. */
+    public void onRequestToggleCompactViewport() {
+        if (!mSquareSplitEnhancementsEnabled) {
+            return;
+        }
+        mSplitLayoutHandler.onRequestToggleCompactViewport();
+    }
+
+    /** Returns the effective stage densityDpi override for the current orientation and toggle. */
+    public int getEffectiveStageDpi() {
+        if (!mSquareSplitEnhancementsEnabled || !mIsLeftRightSplit || !isCompactViewportEnabled()) {
+            return Configuration.DENSITY_DPI_UNDEFINED;
+        }
+        return mCompactDpi;
+    }
+
+    /** Cleanly resets IME offset state and restores divider interactivity prior to axis flip. */
+    public void resetImeForOrientationSwitch() {
+        mImePositionProcessor.reset();
+        setDividerInteractive(true, false, "toggleOrientation");
+    }
+
+    /**
+     * Applies a square split orientation update, recalculating snap targets, mapping the current
+     * snap state onto the new axis, and invalidating cached stage content bounds.
+     */
+    public void applySquareOrientationChange(boolean isLeftRightSplit) {
+        if (!mSquareSplitEnhancementsEnabled) {
+            return;
+        }
+        final int previousState = mSplitState.get();
+        mIsLeftRightSplit = isLeftRightSplit;
+        mStatusBarHider.onLeftRightSplitUpdated(mIsLeftRightSplit);
+        updateDividerConfig(mContext);
+        refreshCompactDpi();
+        updateLayouts();
+        updateInvisibleRect();
+
+        final int targetSnapPosition =
+                (previousState == SNAP_TO_2_10_90 || previousState == SNAP_TO_2_90_10)
+                        ? previousState
+                        : SplitScreenConstants.SNAP_TO_2_50_50;
+        final SnapTarget target = mDividerSnapAlgorithm.findSnapTarget(targetSnapPosition);
+        mDividerPosition = target != null
+                ? target.position
+                : mDividerSnapAlgorithm.getMiddleTarget().position;
+        updateBounds(mDividerPosition);
+        mSplitState.set(target != null
+                ? target.snapPosition : SplitScreenConstants.SNAP_TO_2_50_50);
+        invalidateContentBounds();
+    }
+
+    /**
+     * Re-inflates {@link SplitWindowManager} for the new split orientation without bare-cropping
+     * child stage surfaces ahead of the resize transition.
+     */
+    public void rebuildDividerWindowForResizeTransition() {
+        if (!mInitialized) {
+            return;
+        }
+        mSplitWindowManager.release(null /* t */);
+        mSplitWindowManager.init(this, mInsetsState, true /* isRestoring */, mDesktopState);
+        populateTouchZones();
+    }
+
+    private boolean resolveIsLeftRightSplit(Configuration configuration, int displayId) {
+        if (mSquareSplitEnhancementsEnabled && displayId == DEFAULT_DISPLAY) {
+            return mSquareSplitController == null
+                    || mSquareSplitController.isLeftRightSplitPreferred();
+        }
+        return SplitScreenUtils.isLeftRightSplit(mAllowLeftRightSplitInPortrait,
+                configuration, displayId);
+    }
+
+    private void refreshCompactDpi() {
+        if (!mSquareSplitEnhancementsEnabled) {
+            mCompactDpi = Configuration.DENSITY_DPI_UNDEFINED;
+            return;
+        }
+        if (mSquareSplitController != null) {
+            mCompactDpi = mSquareSplitController.computeCompactDpi(
+                    mRootBounds.width(), mRootBounds.height(), mDividerSize, mDensity);
+        } else {
+            final int targetSwDp = Math.max(240, mContext.getResources().getInteger(
+                    com.android.internal.R.integer.config_squareSplitCompactTargetSwDp));
+            final int minSpanPx = Math.min(mRootBounds.width(), mRootBounds.height());
+            if (minSpanPx <= 0 || mDensity <= 0) {
+                mCompactDpi = Configuration.DENSITY_DPI_UNDEFINED;
+                return;
+            }
+            final int halfPanePx = Math.max(1, (minSpanPx - Math.max(0, mDividerSize)) / 2);
+            final int alignedDpi =
+                    (((halfPanePx * DisplayMetrics.DENSITY_DEFAULT) / targetSwDp) / 4) * 4;
+            final int clampedDpi = Math.max(DisplayMetrics.DENSITY_LOW, alignedDpi);
+            mCompactDpi = clampedDpi < mDensity ? clampedDpi : Configuration.DENSITY_DPI_UNDEFINED;
+        }
+    }
+
     /**
      * Sets whether a Recents transition animation is currently active in {@code StageCoordinator}.
      * When active, local layout adjustments (like IME dimming) are suppressed to avoid conflicting
@@ -1427,19 +1593,27 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
     public boolean applyTaskChanges(WindowContainerTransaction wct,
             ActivityManager.RunningTaskInfo task1, ActivityManager.RunningTaskInfo task2) {
         boolean boundsChanged = false;
-        if (!getTopLeftBounds().equals(getTopLeftContentBounds())
+        final int effectiveStageDpi = getEffectiveStageDpi();
+        final boolean dpiChanged =
+                mSquareSplitEnhancementsEnabled && (effectiveStageDpi != mLastAppliedStageDpi);
+        if (dpiChanged
+                || !getTopLeftBounds().equals(getTopLeftContentBounds())
                 || !task1.token.equals(mWinToken1)) {
             setTaskBounds(wct, task1, getTopLeftBounds());
             getTopLeftContentBounds().set(getTopLeftBounds());
             mWinToken1 = task1.token;
             boundsChanged = true;
         }
-        if (!getBottomRightBounds().equals(getBottomRightContentBounds())
+        if (dpiChanged
+                || !getBottomRightBounds().equals(getBottomRightContentBounds())
                 || !task2.token.equals(mWinToken2)) {
             setTaskBounds(wct, task2, getBottomRightBounds());
             getBottomRightContentBounds().set(getBottomRightBounds());
             mWinToken2 = task2.token;
             boundsChanged = true;
+        }
+        if (mSquareSplitEnhancementsEnabled && boundsChanged) {
+            mLastAppliedStageDpi = effectiveStageDpi;
         }
         return boundsChanged;
     }
@@ -1448,9 +1622,45 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
     public void setTaskBounds(WindowContainerTransaction wct,
             ActivityManager.RunningTaskInfo task, Rect bounds) {
         wct.setBounds(task.token, bounds);
-        wct.setSmallestScreenWidthDp(task.token, getSmallestWidthDp(bounds));
-        wct.setScreenSizeDp(task.token, task.configuration.screenWidthDp,
-                task.configuration.screenHeightDp);
+        if (!mSquareSplitEnhancementsEnabled) {
+            wct.setSmallestScreenWidthDp(task.token, getSmallestWidthDp(bounds));
+            wct.setScreenSizeDp(task.token, task.configuration.screenWidthDp,
+                    task.configuration.screenHeightDp);
+            return;
+        }
+        final int effectiveStageDpi = getEffectiveStageDpi();
+        if (effectiveStageDpi != Configuration.DENSITY_DPI_UNDEFINED && effectiveStageDpi > 0) {
+            final float stageDensity = (float) effectiveStageDpi / DisplayMetrics.DENSITY_DEFAULT;
+            computeStableStageFrame(bounds, mTempStableBounds);
+            final int wDp = Math.max(1, (int) (mTempStableBounds.width() / stageDensity));
+            final int hDp = Math.max(1, (int) (mTempStableBounds.height() / stageDensity));
+            final int swDp = Math.min(wDp, hDp);
+            wct.setDensityDpi(task.token, effectiveStageDpi);
+            wct.setSmallestScreenWidthDp(task.token, swDp);
+            wct.setScreenSizeDp(task.token, wDp, hDp);
+        } else {
+            wct.setDensityDpi(task.token, Configuration.DENSITY_DPI_UNDEFINED);
+            wct.setSmallestScreenWidthDp(task.token, getSmallestWidthDp(bounds));
+            wct.setScreenSizeDp(task.token,
+                    SCREEN_WIDTH_DP_UNDEFINED, SCREEN_HEIGHT_DP_UNDEFINED);
+        }
+    }
+
+    private void computeStableStageFrame(Rect bounds, Rect outRect) {
+        outRect.set(bounds);
+        final Rect stableInsets = getDisplayStableInsets(mContext);
+        if (outRect.right <= mRootBounds.right) {
+            outRect.right = Math.min(mRootBounds.right - stableInsets.right, outRect.right);
+        }
+        if (outRect.bottom <= mRootBounds.bottom) {
+            outRect.bottom = Math.min(mRootBounds.bottom - stableInsets.bottom, outRect.bottom);
+        }
+        if (outRect.left >= mRootBounds.left) {
+            outRect.left = Math.max(mRootBounds.left + stableInsets.left, outRect.left);
+        }
+        if (outRect.top >= mRootBounds.top) {
+            outRect.top = Math.max(mRootBounds.top + stableInsets.top, outRect.top);
+        }
     }
 
     private int getSmallestWidthDp(Rect bounds) {
@@ -1475,28 +1685,49 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
      */
     public void applyLayoutOffsetTarget(WindowContainerTransaction wct, int offsetX, int offsetY,
             ActivityManager.RunningTaskInfo taskInfo1, ActivityManager.RunningTaskInfo taskInfo2) {
-        if (offsetX == 0 && offsetY == 0) {
-            wct.setBounds(taskInfo1.token, getTopLeftBounds());
-            wct.setScreenSizeDp(taskInfo1.token,
-                    SCREEN_WIDTH_DP_UNDEFINED, SCREEN_HEIGHT_DP_UNDEFINED);
+        if (!mSquareSplitEnhancementsEnabled) {
+            if (offsetX == 0 && offsetY == 0) {
+                wct.setBounds(taskInfo1.token, getTopLeftBounds());
+                wct.setScreenSizeDp(taskInfo1.token,
+                        SCREEN_WIDTH_DP_UNDEFINED, SCREEN_HEIGHT_DP_UNDEFINED);
 
-            wct.setBounds(taskInfo2.token, getBottomRightBounds());
-            wct.setScreenSizeDp(taskInfo2.token,
-                    SCREEN_WIDTH_DP_UNDEFINED, SCREEN_HEIGHT_DP_UNDEFINED);
+                wct.setBounds(taskInfo2.token, getBottomRightBounds());
+                wct.setScreenSizeDp(taskInfo2.token,
+                        SCREEN_WIDTH_DP_UNDEFINED, SCREEN_HEIGHT_DP_UNDEFINED);
+            } else {
+                copyTopLeftBounds(mTempRect);
+                mTempRect.offset(offsetX, offsetY);
+                wct.setBounds(taskInfo1.token, mTempRect);
+                wct.setScreenSizeDp(taskInfo1.token,
+                        taskInfo1.configuration.screenWidthDp,
+                        taskInfo1.configuration.screenHeightDp);
+
+                copyBottomRightBounds(mTempRect);
+                mTempRect.offset(offsetX, offsetY);
+                wct.setBounds(taskInfo2.token, mTempRect);
+                wct.setScreenSizeDp(taskInfo2.token,
+                        taskInfo2.configuration.screenWidthDp,
+                        taskInfo2.configuration.screenHeightDp);
+            }
+            return;
+        }
+        if (offsetX == 0 && offsetY == 0) {
+            setTaskBounds(wct, taskInfo1, getTopLeftBounds());
+            setTaskBounds(wct, taskInfo2, getBottomRightBounds());
         } else {
             copyTopLeftBounds(mTempRect);
             mTempRect.offset(offsetX, offsetY);
             wct.setBounds(taskInfo1.token, mTempRect);
             wct.setScreenSizeDp(taskInfo1.token,
-                    taskInfo1.configuration.screenWidthDp,
-                    taskInfo1.configuration.screenHeightDp);
+                     taskInfo1.configuration.screenWidthDp,
+                     taskInfo1.configuration.screenHeightDp);
 
             copyBottomRightBounds(mTempRect);
             mTempRect.offset(offsetX, offsetY);
             wct.setBounds(taskInfo2.token, mTempRect);
             wct.setScreenSizeDp(taskInfo2.token,
-                    taskInfo2.configuration.screenWidthDp,
-                    taskInfo2.configuration.screenHeightDp);
+                     taskInfo2.configuration.screenWidthDp,
+                     taskInfo2.configuration.screenHeightDp);
         }
     }
 
@@ -1509,6 +1740,10 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         pw.println(innerPrefix + "mFreezeDividerWindow=" + mFreezeDividerWindow);
         pw.println(innerPrefix + "mDimNonImeSide=" + mDimNonImeSide);
         pw.println(innerPrefix + "mDividerPosition=" + mDividerPosition);
+        pw.println(innerPrefix + "mSquareSplitEnhancementsEnabled="
+                + mSquareSplitEnhancementsEnabled);
+        pw.println(innerPrefix + "mCompactDpi=" + mCompactDpi);
+        pw.println(innerPrefix + "effectiveStageDpi=" + getEffectiveStageDpi());
         pw.println(innerPrefix + "bounds1=" + getTopLeftBounds().toShortString());
         pw.println(innerPrefix + "dividerBounds=" + mDividerBounds.toShortString());
         pw.println(innerPrefix + "bounds2=" + getBottomRightBounds().toShortString());
@@ -1563,6 +1798,14 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
         default void onDoubleTappedDivider() {
         }
 
+        /** Calls when user taps the divider menu to flip Left/Right <-> Top/Bottom split. */
+        default void onRequestToggleSplitOrientation() {
+        }
+
+        /** Calls when user taps the divider menu to toggle 360dp dual-phone compact viewport. */
+        default void onRequestToggleCompactViewport() {
+        }
+
         /**
          * Sets the excludedInsetsTypes for the IME in the root WindowContainer.
          */
@@ -1587,6 +1830,7 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
          */
         private static final float ADJUSTED_SPLIT_FRACTION_MAX = 0.7f;
         private static final float ADJUSTED_NONFOCUS_DIM = 0.3f;
+        private static final float THIN_IME_BAR_MAX_HEIGHT_DP = 96f;
 
         private final int mDisplayId;
 
@@ -1637,17 +1881,26 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
             mEndImeTop = showing ? shownTop : hiddenTop;
             mImeShown = showing;
 
+            final int imeHeight = Math.abs(mEndImeTop - mStartImeTop);
+            final int thinImeThresholdPx = Math.round(
+                    THIN_IME_BAR_MAX_HEIGHT_DP * mContext.getResources().getDisplayMetrics().density);
+            final boolean isThinImeBar =
+                    mSquareSplitEnhancementsEnabled && mImeShown && imeHeight <= thinImeThresholdPx;
+
             // Update target dim values
             mLastDim1 = mDimValue1;
-            mTargetDim1 = imeLayeringTargetPosition == SPLIT_POSITION_BOTTOM_OR_RIGHT && mImeShown
+            mTargetDim1 = !isThinImeBar
+                    && imeLayeringTargetPosition == SPLIT_POSITION_BOTTOM_OR_RIGHT && mImeShown
                     && mDimNonImeSide ? ADJUSTED_NONFOCUS_DIM : 0.0f;
             mLastDim2 = mDimValue2;
-            mTargetDim2 = imeLayeringTargetPosition == SPLIT_POSITION_TOP_OR_LEFT && mImeShown
+            mTargetDim2 = !isThinImeBar
+                    && imeLayeringTargetPosition == SPLIT_POSITION_TOP_OR_LEFT && mImeShown
                     && mDimNonImeSide ? ADJUSTED_NONFOCUS_DIM : 0.0f;
 
             // Calculate target bounds offset for IME
             mLastYOffset = mYOffsetForIme;
-            final boolean needOffset = imeLayeringTargetPosition == SPLIT_POSITION_BOTTOM_OR_RIGHT
+            final boolean needOffset = !isThinImeBar
+                    && imeLayeringTargetPosition == SPLIT_POSITION_BOTTOM_OR_RIGHT
                     && !isFloating && !mIsLeftRightSplit && mImeShown;
             mTargetYOffset = needOffset ? getTargetYOffset() : 0;
 
@@ -1664,9 +1917,13 @@ public final class SplitLayout implements DisplayInsetsController.OnInsetsChange
             // Make {@link DividerView} non-interactive while IME showing in split mode. Listen to
             // ImePositionProcessor#onImeVisibilityChanged directly in DividerView is not enough
             // because DividerView won't receive onImeVisibilityChanged callback after it being
-            // re-inflated.
-            setDividerInteractive(!mImeShown || !mHasImeFocus || isFloating, true,
-                    "onImeStartPositioning");
+            // re-inflated. Keep interactive for physical keyboard thin candidate bars (<= 96dp).
+            if (isThinImeBar) {
+                setDividerInteractive(true, false, "thinImeBar");
+            } else {
+                setDividerInteractive(!mImeShown || !mHasImeFocus || isFloating, true,
+                        "onImeStartPositioning");
+            }
 
             if (mImeShown) {
                 mSplitLayoutHandler.setExcludeImeInsets(false);

@@ -19,6 +19,7 @@ package com.android.wm.shell.splitscreen;
 import static android.app.ActivityTaskManager.INVALID_TASK_ID;
 import static android.app.WindowConfiguration.WINDOWING_MODE_MULTI_WINDOW;
 import static android.app.WindowConfiguration.WINDOWING_MODE_UNDEFINED;
+import static android.content.res.Configuration.DENSITY_DPI_UNDEFINED;
 import static android.content.res.Configuration.SCREEN_HEIGHT_DP_UNDEFINED;
 import static android.content.res.Configuration.SCREEN_WIDTH_DP_UNDEFINED;
 import static android.content.res.Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED;
@@ -112,6 +113,7 @@ public class StageTaskListener implements ShellTaskOrganizer.TaskListener {
     private final IconProvider mIconProvider;
     private final Optional<WindowDecorViewModel> mWindowDecorViewModel;
     private final Optional<BubbleHelper> mBubbleHelper;
+    private final boolean mSquareSplitEnhancementsEnabled;
 
     /** Whether or not the root task has been created. */
     boolean mHasRootTask = false;
@@ -139,6 +141,8 @@ public class StageTaskListener implements ShellTaskOrganizer.TaskListener {
         mIconProvider = iconProvider;
         mWindowDecorViewModel = windowDecorViewModel;
         mBubbleHelper = bubbleController.map(BubbleController::getBubbleHelper);
+        mSquareSplitEnhancementsEnabled = mContext.getResources().getBoolean(
+                com.android.internal.R.bool.config_squareSplitEnhancementsEnabled);
         final TaskCreationParams params = new TaskCreationParams.Builder()
                 .setName(stageTypeToString(id).toLowerCase())
                 .setDisplayId(displayId)
@@ -519,6 +523,19 @@ public class StageTaskListener implements ShellTaskOrganizer.TaskListener {
     void resetBounds(WindowContainerTransaction wct) {
         wct.setBounds(mRootTaskInfo.token, null);
         wct.setAppBounds(mRootTaskInfo.token, null);
+        wct.setSmallestScreenWidthDp(mRootTaskInfo.token, SMALLEST_SCREEN_WIDTH_DP_UNDEFINED);
+        wct.setScreenSizeDp(mRootTaskInfo.token, SCREEN_WIDTH_DP_UNDEFINED,
+                SCREEN_HEIGHT_DP_UNDEFINED);
+        if (mSquareSplitEnhancementsEnabled) {
+            wct.setDensityDpi(mRootTaskInfo.token, DENSITY_DPI_UNDEFINED);
+        }
+    }
+
+    void clearDensityAndScreenSizeOverrides(WindowContainerTransaction wct) {
+        if (!mSquareSplitEnhancementsEnabled || mRootTaskInfo == null) {
+            return;
+        }
+        wct.setDensityDpi(mRootTaskInfo.token, DENSITY_DPI_UNDEFINED);
         wct.setSmallestScreenWidthDp(mRootTaskInfo.token, SMALLEST_SCREEN_WIDTH_DP_UNDEFINED);
         wct.setScreenSizeDp(mRootTaskInfo.token, SCREEN_WIDTH_DP_UNDEFINED,
                 SCREEN_HEIGHT_DP_UNDEFINED);

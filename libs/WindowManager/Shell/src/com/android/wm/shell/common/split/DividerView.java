@@ -127,6 +127,7 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
     private FrameLayout mDividerBar;
 
     private DividerResizeMenu mResizeMenu;
+    @Nullable private ObjectAnimator mDividerHeightAnimator;
 
     static final Property<DividerView, Integer> DIVIDER_HEIGHT_PROPERTY =
             new Property<DividerView, Integer>(Integer.class, "height") {
@@ -147,11 +148,13 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
     private AnimatorListenerAdapter mAnimatorListener = new AnimatorListenerAdapter() {
         @Override
         public void onAnimationEnd(Animator animation) {
+            mDividerHeightAnimator = null;
             mSetTouchRegion = true;
         }
 
         @Override
         public void onAnimationCancel(Animator animation) {
+            mDividerHeightAnimator = null;
             mSetTouchRegion = true;
         }
     };
@@ -336,6 +339,15 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
                         : R.dimen.split_divider_handle_region_height);
 
         if (mResizeMenu != null) {
+            final ViewGroup desiredParent = mSplitLayout.isSquareSplitEnhancementsEnabled()
+                    ? this : mDividerBar;
+            if (mResizeMenu.getParent() != desiredParent) {
+                if (mResizeMenu.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) mResizeMenu.getParent()).removeView(mResizeMenu);
+                }
+                desiredParent.addView(mResizeMenu, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
             mResizeMenu.setup(mSplitLayout, () -> {
                 mSetTouchRegion = true;
                 requestLayout();
@@ -362,13 +374,17 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
         }
 
         if (!mTempRect.equals(mDividerBounds)) {
+            if (mDividerHeightAnimator != null) {
+                mDividerHeightAnimator.cancel();
+                mDividerHeightAnimator = null;
+            }
             if (animate) {
-                ObjectAnimator animator = ObjectAnimator.ofInt(this,
+                mDividerHeightAnimator = ObjectAnimator.ofInt(this,
                         DIVIDER_HEIGHT_PROPERTY, mDividerBounds.height(), mTempRect.height());
-                animator.setInterpolator(InsetsController.RESIZE_INTERPOLATOR);
-                animator.setDuration(InsetsController.ANIMATION_DURATION_RESIZE);
-                animator.addListener(mAnimatorListener);
-                animator.start();
+                mDividerHeightAnimator.setInterpolator(InsetsController.RESIZE_INTERPOLATOR);
+                mDividerHeightAnimator.setDuration(InsetsController.ANIMATION_DURATION_RESIZE);
+                mDividerHeightAnimator.addListener(mAnimatorListener);
+                mDividerHeightAnimator.start();
             } else {
                 DIVIDER_HEIGHT_PROPERTY.set(this, mTempRect.height());
                 mSetTouchRegion = true;
@@ -416,22 +432,33 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
         if (mSetTouchRegion) {
             int width = mHandleRegionWidth;
             int height = mHandleRegionHeight;
+            final boolean squareCapsuleShowing = mResizeMenu != null && mResizeMenu.isShowing()
+                    && mSplitLayout != null && mSplitLayout.isSquareSplitEnhancementsEnabled();
 
             if (mResizeMenu != null && mResizeMenu.isShowing()) {
-                int btnSize = resources.getDimensionPixelSize(R.dimen.split_divider_button_size);
-                int gap = resources.getDimensionPixelSize(R.dimen.split_divider_button_margin);
-                if (mSplitLayout.isLeftRightSplit()) {
-                    height = Math.max(height, btnSize);
-                    width += 2 * (btnSize + gap);
+                if (squareCapsuleShowing) {
+                    width = Math.max(width, mResizeMenu.getCapsuleTouchWidth());
+                    height = Math.max(height, mResizeMenu.getCapsuleTouchHeight());
                 } else {
-                    width = Math.max(width, btnSize);
-                    height += 2 * (btnSize + gap);
+                    int btnSize = resources.getDimensionPixelSize(
+                            R.dimen.split_divider_button_size);
+                    int gap = resources.getDimensionPixelSize(R.dimen.split_divider_button_margin);
+                    if (mSplitLayout.isLeftRightSplit()) {
+                        height = Math.max(height, btnSize);
+                        width += 2 * (btnSize + gap);
+                    } else {
+                        width = Math.max(width, btnSize);
+                        height += 2 * (btnSize + gap);
+                    }
                 }
             }
 
             int startX = (getWidth() - width) / 2;
             int startY = (getHeight() - height) / 2;
             mTempRect.set(startX, startY, startX + width, startY + height);
+            if (squareCapsuleShowing) {
+                mResizeMenu.unionCapsuleBoundsInRoot(this, mTempRect);
+            }
             mSplitWindowManager.setTouchRegion(mTempRect);
             mSetTouchRegion = false;
         }
@@ -455,6 +482,14 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
     }
 
     @Override
+    public boolean onInterceptTouchEvent(MotionEvent ev) {
+        if (mSplitLayout == null || !mInteractive) {
+            return true;
+        }
+        return super.onInterceptTouchEvent(ev);
+    }
+
+    @Override
     public boolean onTouch(View v, MotionEvent event) {
         if (mSplitLayout == null || !mInteractive) {
             return false;
@@ -463,7 +498,10 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
         if (mResizeMenu != null && mResizeMenu.isShowing()) {
             float x = event.getX();
             float y = event.getY();
-            if (mResizeMenu.isTouchInside(x, y) || isTouchInView(mHandle, x, y)) {
+            final boolean touchInside = mSplitLayout.isSquareSplitEnhancementsEnabled()
+                    ? mResizeMenu.isTouchInside(x, y)
+                    : (mResizeMenu.isTouchInside(x, y) || isTouchInView(mHandle, x, y));
+            if (touchInside) {
                 // Let the touch proceed to buttons
             } else {
                 hideButtons();
@@ -554,6 +592,10 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
 
     /** Toggles the visibility of the accessibility resize menu buttons. */
     private void toggleButtons() {
+        if (!mInteractive) {
+            hideButtons();
+            return;
+        }
         if (mResizeMenu != null) {
             if (mResizeMenu.isShowing()) {
                 mResizeMenu.hide();
@@ -567,6 +609,28 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
         if (mResizeMenu != null) {
             mResizeMenu.hide();
         }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        hideButtons();
+        if (mResizeMenu != null) {
+            mResizeMenu.hideImmediate();
+        }
+        if (mDividerHeightAnimator != null) {
+            mDividerHeightAnimator.cancel();
+            mDividerHeightAnimator = null;
+        }
+        if (mHandle != null) {
+            mHandle.animate().cancel();
+        }
+        cleanUpMagneticSnapFramework();
+        if (mVelocityTracker != null) {
+            mVelocityTracker.recycle();
+            mVelocityTracker = null;
+        }
+        mMoving = false;
     }
 
     @Override
@@ -763,6 +827,13 @@ public class DividerView extends FrameLayout implements View.OnTouchListener {
      * @param from caller from where.
      */
     void setInteractive(boolean interactive, boolean hideHandle, String from) {
+        if (!interactive) {
+            hideButtons();
+            if (mResizeMenu != null && mSplitLayout != null
+                    && mSplitLayout.isSquareSplitEnhancementsEnabled()) {
+                mResizeMenu.hideImmediate();
+            }
+        }
         if (interactive == mInteractive) return;
         ProtoLog.d(ShellProtoLogGroup.WM_SHELL_SPLIT_SCREEN,
                 "Set divider bar %s hide handle=%b from %s",

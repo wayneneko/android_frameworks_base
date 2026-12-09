@@ -14348,6 +14348,24 @@ public final class Settings {
                 "p26_screen_compat_wechat_mp";
 
         /**
+         * Per-user preferred split-screen orientation on square displays:
+         * {@code 0} = Left/Right split (default), {@code 1} = Top/Bottom split.
+         * Restricted to system_server and platform-signed system apps (not {@code @Readable}).
+         * @hide
+         */
+        public static final String SQUARE_SPLIT_ORIENTATION =
+                "square_split_orientation";
+
+        /**
+         * Per-user toggle for 360dp dual-phone compact viewport mode during Left/Right split
+         * on square displays: {@code 1} = enabled (default), {@code 0} = disabled (native DPI).
+         * Restricted to system_server and platform-signed system apps (not {@code @Readable}).
+         * @hide
+         */
+        public static final String SQUARE_SPLIT_COMPACT_VIEWPORT =
+                "square_split_compact_viewport";
+
+        /**
          * Whether to show led light animation on incoming call from favorite contact.
          *
          * <p>Type: int (0 for false, 1 for true)

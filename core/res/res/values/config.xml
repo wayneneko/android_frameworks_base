@@ -6784,6 +6784,17 @@
     <!-- Optional device-specific packages exempt from square screen compatibility overrides. -->
     <string-array name="config_squareScreenCompatExemptPackages" translatable="false" />
 
+    <!-- Whether square split-screen enhancements (asymmetric 32:68 and exact 16:9 snap targets,
+         20dp magnetic free hover, thin physical-keyboard IME bar zero-offset, in-place
+         Left/Right <-> Top/Bottom orientation toggle, 360dp dual-phone compact viewport,
+         and parallel-axis divider capsule menu) are enabled. Defaults to false so unaffected
+         devices preserve 100% unmodified AOSP split-screen behavior. -->
+    <bool name="config_squareSplitEnhancementsEnabled">false</bool>
+
+    <!-- Target smallestScreenWidthDp per split pane when 360dp compact viewport mode is
+         active in Left/Right split on square displays. -->
+    <integer name="config_squareSplitCompactTargetSwDp">360</integer>
+
     <!-- Whether sending compat fake focus for split screen resumed activities is enabled.
          Needed because some game engines wait to get focus before drawing the content of
          the app which isn't guaranteed by default in multi-window modes. -->

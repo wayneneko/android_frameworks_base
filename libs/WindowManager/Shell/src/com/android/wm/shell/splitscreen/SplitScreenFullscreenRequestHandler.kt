@@ -76,7 +76,11 @@ class SplitScreenFullscreenRequestHandler(
             else SplitScreenConstants.SPLIT_POSITION_TOP_OR_LEFT
         val otherTaskId: Int = stageCoordinator.getTaskId(oppositePosition)
 
-        if (!SplitScreenConstants.isPersistentSnapPosition(snapPosition)) {
+        val allowSnapPosition =
+            SplitScreenConstants.isPersistentSnapPosition(snapPosition) ||
+                (stageCoordinator.isSquareSplitEnhancementsEnabled() &&
+                    snapPosition == SplitScreenConstants.SNAP_TO_NONE)
+        if (!allowSnapPosition) {
             ProtoLog.d(
                 WM_SHELL_SPLIT_SCREEN,
                 "handleEnterFullscreen: snap position is not persistent, rejecting request for " +
@@ -162,6 +166,13 @@ class SplitScreenFullscreenRequestHandler(
             otherTaskId,
         )
 
+        @SuppressLint("WrongConstant")
+        val restoreSnapPosition =
+            if (restorableState.originalSnapPosition == SplitScreenConstants.SNAP_TO_NONE) {
+                SplitScreenConstants.SNAP_TO_2_50_50
+            } else {
+                restorableState.originalSnapPosition
+            }
         val wct = WindowContainerTransaction()
         stageCoordinator.startTasksWithExistingTransition(
             transition,
@@ -171,7 +182,7 @@ class SplitScreenFullscreenRequestHandler(
             otherTaskId,
             null,
             restorableState.originalSplitPosition,
-            restorableState.originalSnapPosition,
+            restoreSnapPosition,
         )
         return ExitResult.Approved(wct, this)
     }

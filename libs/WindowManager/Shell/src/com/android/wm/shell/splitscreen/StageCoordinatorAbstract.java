@@ -57,6 +57,7 @@ import com.android.wm.shell.common.ShellExecutor;
 import com.android.wm.shell.common.SyncTransactionQueue;
 import com.android.wm.shell.common.split.SplitLayout;
 import com.android.wm.shell.common.split.SplitState;
+import com.android.wm.shell.common.split.SquareSplitController;
 import com.android.wm.shell.desktopmode.DesktopTasksController;
 import com.android.wm.shell.desktopmode.DesktopUserRepositories;
 import com.android.wm.shell.packageupdate.PackageUpdateController;
@@ -108,6 +109,35 @@ public abstract class StageCoordinatorAbstract implements SplitLayout.SplitLayou
             IActivityTaskManager activityTaskManager, MSDLPlayer msdlPlayer,
             Optional<BubbleController> bubbleController,
             Optional<PackageUpdateController> packageUpdateController) {
+        return createStageCoordinator(context, displayId, syncQueue, taskOrganizer,
+                displayController, displayImeController, displayInsetsController, transitions,
+                transactionPool, iconProvider, mainExecutor, mainHandler, recentTasks,
+                launchAdjacentController, windowDecorViewModel, splitState,
+                desktopTasksController, desktopUserRepositories, rootTDAOrganizer,
+                rootDisplayAreaOrganizer, desktopState, activityTaskManager, msdlPlayer,
+                bubbleController, packageUpdateController, null /* squareSplitController */);
+    }
+
+    /**
+     * Creates a new StageCoordinator with optional square split-screen controller.
+     */
+    public static StageCoordinator createStageCoordinator(Context context,
+            int displayId, SyncTransactionQueue syncQueue,
+            ShellTaskOrganizer taskOrganizer, DisplayController displayController,
+            DisplayImeController displayImeController,
+            DisplayInsetsController displayInsetsController, Transitions transitions,
+            TransactionPool transactionPool, IconProvider iconProvider, ShellExecutor mainExecutor,
+            Handler mainHandler, Optional<RecentTasksController> recentTasks,
+            LaunchAdjacentController launchAdjacentController,
+            Optional<WindowDecorViewModel> windowDecorViewModel, SplitState splitState,
+            Optional<DesktopTasksController> desktopTasksController,
+            Optional<DesktopUserRepositories> desktopUserRepositories,
+            RootTaskDisplayAreaOrganizer rootTDAOrganizer,
+            RootDisplayAreaOrganizer rootDisplayAreaOrganizer, DesktopState desktopState,
+            IActivityTaskManager activityTaskManager, MSDLPlayer msdlPlayer,
+            Optional<BubbleController> bubbleController,
+            Optional<PackageUpdateController> packageUpdateController,
+            @Nullable SquareSplitController squareSplitController) {
         if (enable2x1Split()) {
             return new StageCoordinator2(context, displayId, syncQueue, taskOrganizer,
                     displayController, displayImeController, displayInsetsController, transitions,
@@ -124,7 +154,7 @@ public abstract class StageCoordinatorAbstract implements SplitLayout.SplitLayou
                 launchAdjacentController, windowDecorViewModel, splitState,
                 desktopTasksController, desktopUserRepositories, rootTDAOrganizer,
                 rootDisplayAreaOrganizer, desktopState, activityTaskManager, msdlPlayer,
-                bubbleController, packageUpdateController);
+                bubbleController, packageUpdateController, squareSplitController);
     }
 
     /// ////////////////////////////////////////////////////////////////////////////////////////////
@@ -473,6 +503,11 @@ public abstract class StageCoordinatorAbstract implements SplitLayout.SplitLayou
 
     @SnapPosition
     abstract int calculateCurrentSnapPosition();
+
+    /** Returns {@code true} when square split-screen enhancements are enabled via RRO. */
+    boolean isSquareSplitEnhancementsEnabled() {
+        return false;
+    }
 
     /**
      * Set divider visibility flag and try to apply it, the param transaction is used to apply.

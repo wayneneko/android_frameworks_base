@@ -181,4 +181,16 @@
     <string name="open_by_default_splash_dialog_app_text" msgid="2680408983754147907">"留在应用内"</string>
     <string name="open_by_default_splash_dialog_ask_me_later_text" msgid="2706872945449736432">"以后再说"</string>
     <string name="package_update_text" msgid="196015273357188152">"正在更新…"</string>
+    <string name="square_split_action_switch_to_top_bottom">"切换为上下分屏"</string>
+    <string name="square_split_action_switch_to_left_right">"切换为左右分屏"</string>
+    <string name="square_split_action_swap_left_right">"互换左右应用位置"</string>
+    <string name="square_split_action_swap_top_bottom">"互换上下应用位置"</string>
+    <string name="square_split_action_compact_viewport_on">"360dp 双机紧凑视口（已开启），点按恢复默认字号"</string>
+    <string name="square_split_action_compact_viewport_off">"360dp 双机紧凑视口（已关闭），点按开启"</string>
+    <string name="square_split_action_snap_68_32">"切换为 68:32 黄金分屏比例"</string>
+    <string name="square_split_action_reset_50_50">"恢复 50:50 对称分屏比例"</string>
+    <string name="square_split_action_video_16_9">"切换为顶部 16:9 满宽观影比例"</string>
+    <string name="square_split_action_video_16_9_active">"16:9 满宽观影比例（已激活），点按恢复 50:50 分屏"</string>
+    <string name="square_split_action_ref_33_67">"切换为 33:67 顶部参考小窗比例"</string>
+    <string name="square_split_action_ref_33_67_active">"33:67 顶部参考比例（已激活），点按恢复 50:50 分屏"</string>
 </resources>

@@ -413,4 +413,18 @@
 
     <!-- Text to show during package update. -->
     <string name="package_update_text">Updating...</string>
+
+    <!-- Square split-screen divider capsule menu accessibility descriptions -->
+    <string name="square_split_action_switch_to_top_bottom">Switch to top and bottom split</string>
+    <string name="square_split_action_switch_to_left_right">Switch to left and right split</string>
+    <string name="square_split_action_swap_left_right">Swap left and right apps</string>
+    <string name="square_split_action_swap_top_bottom">Swap top and bottom apps</string>
+    <string name="square_split_action_compact_viewport_on">Dual-phone compact viewport on, tap to restore default size</string>
+    <string name="square_split_action_compact_viewport_off">Dual-phone compact viewport off, tap to enable</string>
+    <string name="square_split_action_snap_68_32">Snap to 68:32 split ratio</string>
+    <string name="square_split_action_reset_50_50">Reset to 50:50 equal split</string>
+    <string name="square_split_action_video_16_9">Snap top app to 16:9 full-width video</string>
+    <string name="square_split_action_video_16_9_active">16:9 top video preset active, tap for 50:50 split</string>
+    <string name="square_split_action_ref_33_67">Snap to 33:67 top reference split</string>
+    <string name="square_split_action_ref_33_67_active">33:67 top reference preset active, tap for 50:50 split</string>
 </resources>
