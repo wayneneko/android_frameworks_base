@@ -525,6 +525,8 @@ public class Notifier {
         newWorkSource = (newWorkSource == null) ? null : new WorkSource(newWorkSource);
         final int monitorType = getBatteryStatsWakeLockMonitorType(flags);
         final int newMonitorType = getBatteryStatsWakeLockMonitorType(newFlags);
+        final int effectiveUid = getSingleEffectiveUid(workSource, ownerUid);
+        final int newEffectiveUid = getSingleEffectiveUid(newWorkSource, newOwnerUid);
         if (workSource != null && newWorkSource != null
                 && monitorType >= 0 && newMonitorType >= 0) {
             if (DEBUG) {
@@ -553,6 +555,26 @@ public class Notifier {
             } catch (RemoteException ex) {
                 // Ignore
             }
+        } else if ((workSource == null) != (newWorkSource == null)
+                && monitorType >= 0 && monitorType == newMonitorType
+                && ownerUid == newOwnerUid && ownerPid == newOwnerPid
+                && flags == newFlags && !isBeingCached
+                && callback == null && newCallback == null
+                && effectiveUid >= 0 && effectiveUid == newEffectiveUid
+                && java.util.Objects.equals(tag, newTag)
+                && java.util.Objects.equals(historyTag, newHistoryTag)) {
+            if (DEBUG) {
+                Slog.d(TAG, "onWakeLockChanging (same effective uid): flags=" + newFlags
+                        + ", tag=\"" + newTag + "\", packageName=" + newPackageName
+                        + ", ownerUid=" + newOwnerUid + ", ownerPid=" + newOwnerPid
+                        + ", workSource=" + newWorkSource);
+            }
+            logWakelockStateChanged(flags, tag, ownerUid, ownerPid, workSource,
+                    WakelockEventType.RELEASE, /* exemptUid */ -1, isCached);
+            logWakelockStateChanged(newFlags, newTag, newOwnerUid, newOwnerPid, newWorkSource,
+                    WakelockEventType.ACQUIRE, /* exemptUid */ -1, isCached);
+            notifyWakelockAppOpsChanging(workSource == null, ownerUid, packageName,
+                    newWorkSource == null, newOwnerUid, newPackageName);
         } else if (!PowerManagerService.isSameCallback(callback, newCallback)) {
             onWakeLockReleased(flags, tag, packageName, ownerUid, ownerPid, workSource, historyTag,
                     null /* Do not notify the old callback */);
@@ -1447,6 +1469,32 @@ public class Notifier {
         }
         getWakeLockLog(flags).onWakeLockReleased(tag, getUidForWakeLockLog(ownerUid, workSource),
                 currentTime);
+    }
+
+    @SuppressLint("AndroidFrameworkRequiresPermission")
+    private void notifyWakelockAppOpsChanging(boolean finishAppOp, int ownerUid,
+            String packageName, boolean startAppOp, int newOwnerUid, String newPackageName) {
+        mHandler.post(() -> {
+            if (finishAppOp) {
+                mAppOps.finishOp(AppOpsManager.OP_WAKE_LOCK, ownerUid, packageName, null);
+            }
+            if (startAppOp) {
+                mAppOps.startOpNoThrow(
+                        AppOpsManager.OP_WAKE_LOCK, newOwnerUid, newPackageName,
+                        false, null, null);
+            }
+        });
+    }
+
+    private static int getSingleEffectiveUid(WorkSource ws, int ownerUid) {
+        if (ws == null) {
+            return ownerUid;
+        }
+        if (ws.size() == 1
+                && (ws.getWorkChains() == null || ws.getWorkChains().isEmpty())) {
+            return ws.getUid(0);
+        }
+        return -1;
     }
 
     @SuppressLint("AndroidFrameworkRequiresPermission")

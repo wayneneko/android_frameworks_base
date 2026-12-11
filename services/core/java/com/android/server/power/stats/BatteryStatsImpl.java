@@ -4675,6 +4675,18 @@ public class BatteryStatsImpl extends BatteryStats {
             long elapsedRealtimeMs, long uptimeMs) {
         List<WorkChain>[] wcs = WorkSource.diffChains(ws, newWs);
 
+        if (wcs == null
+                && ws.size() == 1 && newWs.size() == 1
+                && ws.getUid(0) == newWs.getUid(0)
+                && (ws.getWorkChains() == null || ws.getWorkChains().isEmpty())
+                && (newWs.getWorkChains() == null || newWs.getWorkChains().isEmpty())
+                && pid == newPid && type == newType
+                && java.util.Objects.equals(name, newName)
+                && java.util.Objects.equals(historyName, newHistoryName)
+                && (type != WAKE_TYPE_PARTIAL || mWakeLockImportant || newUnimportantForLogging)) {
+            return;
+        }
+
         // For correct semantics, we start the need worksources first, so that we won't
         // make inappropriate history items as if all wake locks went away and new ones
         // appeared.  This is okay because tracking of wake locks allows nesting.
@@ -9984,7 +9996,8 @@ public class BatteryStatsImpl extends BatteryStats {
 
                 final int batteryConsumerProcessState =
                         mapUidProcessStateToBatteryConsumerProcessState(uidRunningState);
-                if (mBsi.mSystemReady) {
+                if (mBsi.mSystemReady
+                        && prevBatteryConsumerProcessState != batteryConsumerProcessState) {
                     mBsi.mHistory.recordProcessStateChange(elapsedRealtimeMs, uptimeMs, mUid,
                             batteryConsumerProcessState);
                 }
@@ -11987,6 +12000,9 @@ public class BatteryStatsImpl extends BatteryStats {
         }
     }
 
+    @GuardedBy("this")
+    private boolean mCellularHighTxPowerActive;
+
     /**
      * Add modem tx power to history
      * Device is said to be in high cellular transmit power when it has spent most of the transmit
@@ -12005,8 +12021,14 @@ public class BatteryStatsImpl extends BatteryStats {
                 levelMaxTimeSpent = i;
             }
         }
-        if (levelMaxTimeSpent == MODEM_TX_POWER_LEVEL_COUNT - 1) {
+        final boolean highTxPower = (levelMaxTimeSpent == MODEM_TX_POWER_LEVEL_COUNT - 1);
+        if (highTxPower && !mCellularHighTxPowerActive) {
+            mCellularHighTxPowerActive = true;
             mHistory.recordState2StartEvent(elapsedRealtimeMs, uptimeMs,
+                    HistoryItem.STATE2_CELLULAR_HIGH_TX_POWER_FLAG);
+        } else if (!highTxPower && mCellularHighTxPowerActive) {
+            mCellularHighTxPowerActive = false;
+            mHistory.recordState2StopEvent(elapsedRealtimeMs, uptimeMs,
                     HistoryItem.STATE2_CELLULAR_HIGH_TX_POWER_FLAG);
         }
     }
