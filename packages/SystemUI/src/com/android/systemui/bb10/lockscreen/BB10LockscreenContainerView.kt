@@ -137,6 +137,7 @@ constructor(
     private var fingerXFraction: Float = 0.50f
     private var canDismissWithoutBouncer: Boolean = true
     private var qsExpansionFraction: Float = 0f
+    private var swipeWakeDimFraction: Float = 0f
 
     // Inline preview & two-tap confirmation state
     private var selectedCategory: BB10LockscreenCategory? = null
@@ -197,6 +198,7 @@ constructor(
     private val fallbackCurtainPaint = Paint()
     private val secureDimOverlayPaint = Paint().apply { color = 0xCC000000.toInt() }
     private val qsDimPaint = Paint()
+    private val swipeWakeDimPaint = Paint()
 
     private val addCompositePaint =
         Paint().apply {
@@ -743,6 +745,18 @@ constructor(
         }
     }
 
+    /**
+     * Controls the black dimming veil (`0f..1f`) rendered when pushing a live screen-off swipe-wake
+     * curtain back down toward the bottom bezel before releasing to re-sleep.
+     */
+    fun setSwipeWakeDimFraction(fraction: Float) {
+        val clamped = if (fraction.isFinite()) fraction.coerceIn(0f, 1f) else 0f
+        if (swipeWakeDimFraction != clamped) {
+            swipeWakeDimFraction = clamped
+            invalidate()
+        }
+    }
+
     fun getTopQsPassthroughHeightPx(): Float {
         return statusBarView.statusBarHeightPx * 1.4f
     }
@@ -825,6 +839,7 @@ constructor(
         activeLocalPointerId = MotionEvent.INVALID_POINTER_ID
         updatePressedTile(null)
         qsExpansionFraction = 0f
+        swipeWakeDimFraction = 0f
         statusBarView.setQsExpansionFraction(0f)
         updateChildVisibilitiesAndAlphas()
         invalidate()
@@ -1150,6 +1165,11 @@ constructor(
             qsDimPaint.color = Color.argb(dimAlpha, 0, 0, 0)
             val topY = statusBarView.row1HeightPx.toFloat().coerceAtLeast(0f)
             canvas.drawRect(0f, topY, width.toFloat(), height.toFloat(), qsDimPaint)
+        }
+        if (swipeWakeDimFraction > 0.004f && width > 0 && height > 0) {
+            val dimAlpha = (swipeWakeDimFraction * 255f).roundToInt().coerceIn(0, 255)
+            swipeWakeDimPaint.color = Color.argb(dimAlpha, 0, 0, 0)
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), swipeWakeDimPaint)
         }
     }
 

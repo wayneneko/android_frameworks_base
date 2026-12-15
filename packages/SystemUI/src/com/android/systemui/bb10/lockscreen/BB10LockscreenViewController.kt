@@ -119,7 +119,11 @@ constructor(
     private var pendingSwipeWakeUptimeMs: Long = 0L
     private var swipeWakeAdoptWindowUntilUptimeMs: Long = 0L
     private var pendingSwipeWakeSawInteractive: Boolean = false
+    private var pendingSwipeWakeFastCommit: Boolean = false
+    private var isPlayingSwipeWakePeekHint: Boolean = false
     private var isCurrentCurtainFromSwipeWake: Boolean = false
+    private var swipeWakePeakLiftFraction: Float = 0f
+    private var lastCurtainRawLiftFraction: Float = 0f
     private var swipeWakePeekCheckScheduled: Boolean = false
     private var lastScreenTurnedOnUptimeMs: Long = 0L
     private var velocityTracker: VelocityTracker? = null
@@ -208,6 +212,12 @@ constructor(
         clearPendingSwipeWake()
     }
 
+    private val clearReSleepDimSafetyRunnable = Runnable {
+        if (powerManager.isInteractive) {
+            clearSwipeWakeDim()
+        }
+    }
+
     private val swipeWakePeekHintRunnable = Runnable {
         swipeWakePeekCheckScheduled = false
         if (!isPendingSwipeWakeActiveNow()) {
@@ -230,7 +240,7 @@ constructor(
             return@Runnable
         }
         Log.i(TAG, "Swipe wake finger already lifted -> playing BB10 curtain peek hint bounce")
-        clearPendingSwipeWake(clearAdoptWindow = false)
+        clearPendingSwipeWake(clearAdoptWindow = true)
         animatePeekHintFromSwipeWake()
     }
 
@@ -258,6 +268,9 @@ constructor(
             if (!keyguardShowing || keyguardOccluded || bouncerShowing || isDozing) {
                 isTouchDraggingCurtain = false
                 isCurrentCurtainFromSwipeWake = false
+                swipeWakePeakLiftFraction = 0f
+                lastCurtainRawLiftFraction = 0f
+                clearSwipeWakeDim()
                 activeTouchMode = TouchMode.NONE
                 directTouchMode = TouchMode.NONE
                 activeTouchDeviceId = -1
@@ -314,6 +327,9 @@ constructor(
                     isUnlockCompleting = false
                     isTouchDraggingCurtain = false
                     isCurrentCurtainFromSwipeWake = false
+                    swipeWakePeakLiftFraction = 0f
+                    lastCurtainRawLiftFraction = 0f
+                    clearSwipeWakeDim()
                     activeTouchMode = TouchMode.NONE
                     directTouchMode = TouchMode.NONE
                     activeTouchDeviceId = -1
@@ -340,6 +356,9 @@ constructor(
                     clearPendingSwipeWake()
                     isTouchDraggingCurtain = false
                     isCurrentCurtainFromSwipeWake = false
+                    swipeWakePeakLiftFraction = 0f
+                    lastCurtainRawLiftFraction = 0f
+                    clearSwipeWakeDim()
                     activeTouchMode = TouchMode.NONE
                     directTouchMode = TouchMode.NONE
                     activeTouchDeviceId = -1
@@ -361,6 +380,7 @@ constructor(
     private val screenObserver =
         object : ScreenLifecycle.Observer {
             override fun onScreenTurnedOn() {
+                clearSwipeWakeDim()
                 lastScreenTurnedOnUptimeMs = SystemClock.uptimeMillis()
                 if (pendingSwipeWakeUptimeMs > 0L || swipeWakeAdoptWindowUntilUptimeMs > 0L) {
                     pendingSwipeWakeSawInteractive = true
@@ -375,6 +395,7 @@ constructor(
             }
 
             override fun onScreenTurnedOff() {
+                clearSwipeWakeDim()
                 if (pendingSwipeWakeSawInteractive) {
                     clearPendingSwipeWake()
                 }
@@ -383,7 +404,12 @@ constructor(
 
     private val wakefulnessObserver =
         object : WakefulnessLifecycle.Observer {
+            override fun onStartedWakingUp() {
+                clearSwipeWakeDim()
+            }
+
             override fun onFinishedWakingUp() {
+                clearSwipeWakeDim()
                 if (pendingSwipeWakeUptimeMs > 0L || swipeWakeAdoptWindowUntilUptimeMs > 0L) {
                     pendingSwipeWakeSawInteractive = true
                 }
@@ -397,6 +423,7 @@ constructor(
             }
 
             override fun onFinishedGoingToSleep() {
+                clearSwipeWakeDim()
                 if (pendingSwipeWakeSawInteractive) {
                     clearPendingSwipeWake()
                 }
@@ -533,6 +560,20 @@ constructor(
         }
     }
 
+    /**
+     * Invoked by `CentralSurfacesCommandQueueCallbacks` when `PhoneWindowManager` validates a
+     * genuine hardware `KEY_BB10_SWIPE_COMMIT` (scancode `298`) from an early-lift screen-off
+     * fast swipe. Strictly honors `canDismissWithoutBouncerNow()` so secured devices always open
+     * the Primary Bouncer (never bypassing lockscreen authentication).
+     */
+    fun onScreenOffSwipeFastCommitRequested() {
+        if (Looper.myLooper() == mainHandler.looper) {
+            handleScreenOffSwipeFastCommitRequestedOnMain()
+        } else {
+            mainHandler.post { handleScreenOffSwipeFastCommitRequestedOnMain() }
+        }
+    }
+
     private fun handleScreenOffSwipeWakeRequestedOnMain() {
         if (!bb10UiModeRepository.isEnabledNow) {
             Log.i(TAG, "Ignoring screen-off swipe wake: BB10 UI mode disabled")
@@ -542,6 +583,7 @@ constructor(
         pendingSwipeWakeUptimeMs = now
         swipeWakeAdoptWindowUntilUptimeMs = now + SWIPE_WAKE_ADOPT_WINDOW_MS
         pendingSwipeWakeSawInteractive = powerManager.isInteractive
+        pendingSwipeWakeFastCommit = false
         swipeWakePeekCheckScheduled = false
         mainHandler.removeCallbacks(swipeWakePeekHintRunnable)
         Log.i(
@@ -553,8 +595,44 @@ constructor(
         tryConsumePendingSwipeWake()
     }
 
+    private fun handleScreenOffSwipeFastCommitRequestedOnMain() {
+        if (!bb10UiModeRepository.isEnabledNow || !powerManager.isInteractive) {
+            return
+        }
+        if (
+            !keyguardStateController.isShowing ||
+                keyguardStateController.isOccluded ||
+                isBouncerShowingNow()
+        ) {
+            return
+        }
+        if (
+            isTouchDraggingCurtain ||
+                isUnlockCompleting ||
+                (isCurtainSettling && !isPlayingSwipeWakePeekHint)
+        ) {
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        if (pendingSwipeWakeUptimeMs <= 0L) {
+            pendingSwipeWakeUptimeMs = now
+            pendingSwipeWakeSawInteractive = true
+            mainHandler.removeCallbacks(clearPendingSwipeWakeRunnable)
+            mainHandler.postDelayed(clearPendingSwipeWakeRunnable, SWIPE_WAKE_PENDING_TTL_MS)
+        }
+        pendingSwipeWakeFastCommit = true
+        swipeWakePeekCheckScheduled = false
+        mainHandler.removeCallbacks(swipeWakePeekHintRunnable)
+        Log.i(
+            TAG,
+            "Screen-off swipe fast-commit requested (canDismiss=${canDismissWithoutBouncerNow()}, peekHint=$isPlayingSwipeWakePeekHint)",
+        )
+        tryConsumePendingSwipeWake()
+    }
+
     private fun clearPendingSwipeWake(clearAdoptWindow: Boolean = true) {
         pendingSwipeWakeUptimeMs = 0L
+        pendingSwipeWakeFastCommit = false
         if (clearAdoptWindow) {
             swipeWakeAdoptWindowUntilUptimeMs = 0L
             pendingSwipeWakeSawInteractive = false
@@ -564,10 +642,14 @@ constructor(
         mainHandler.removeCallbacks(swipeWakePeekHintRunnable)
     }
 
+    private fun clearSwipeWakeDim() {
+        mainHandler.removeCallbacks(clearReSleepDimSafetyRunnable)
+        containerView?.setSwipeWakeDimFraction(0f)
+    }
+
     private fun isPanelReadyForSwipeWakePeel(): Boolean {
         return wakefulnessLifecycle.wakefulness == WakefulnessLifecycle.WAKEFULNESS_AWAKE &&
-            screenLifecycle.screenState != ScreenLifecycle.SCREEN_TURNING_ON &&
-            screenLifecycle.screenState != ScreenLifecycle.SCREEN_TURNING_OFF
+            screenLifecycle.screenState == ScreenLifecycle.SCREEN_ON
     }
 
     private fun tryConsumePendingSwipeWake() {
@@ -588,6 +670,14 @@ constructor(
         }
         pendingSwipeWakeSawInteractive = true
 
+        if (
+            wakefulnessLifecycle.wakefulness == WakefulnessLifecycle.WAKEFULNESS_AWAKE &&
+                wakefulnessLifecycle.lastWakeReason != PowerManager.WAKE_REASON_GESTURE
+        ) {
+            clearPendingSwipeWake()
+            return
+        }
+
         if (statusBarStateController.isDozing) {
             return
         }
@@ -606,6 +696,12 @@ constructor(
             return
         }
 
+        if (pendingSwipeWakeFastCommit) {
+            clearPendingSwipeWake()
+            executeSwipeWakeFastCommit()
+            return
+        }
+
         if (!swipeWakePeekCheckScheduled) {
             swipeWakePeekCheckScheduled = true
             mainHandler.removeCallbacks(swipeWakePeekHintRunnable)
@@ -614,6 +710,71 @@ constructor(
                 SWIPE_WAKE_TOUCH_HANDOFF_GRACE_MS,
             )
         }
+    }
+
+    private fun executeSwipeWakeFastCommit(): Boolean {
+        if (
+            !bb10UiModeRepository.isEnabledNow ||
+                !powerManager.isInteractive ||
+                statusBarStateController.isDozing ||
+                !isLockscreenActiveNow ||
+                isTouchDraggingCurtain ||
+                isUnlockCompleting
+        ) {
+            return false
+        }
+        if (isCurtainSettling && !isPlayingSwipeWakePeekHint) {
+            return false
+        }
+        pokeUserActivity(force = true)
+        tryBindContainerView()
+        containerView?.collapsePreviewImmediate()
+
+        val startLift =
+            if (isPlayingSwipeWakePeekHint) max(currentLiftFraction, 0.04f) else 0.04f
+        curtainAnimator?.cancel()
+        isPlayingSwipeWakePeekHint = false
+        clearSwipeWakeDim()
+
+        val canDismiss = canDismissWithoutBouncerNow()
+        canDismissForCurrentGesture = canDismiss
+
+        val now = SystemClock.uptimeMillis()
+        val sinceScreenOnMs =
+            if (lastScreenTurnedOnUptimeMs > 0L) {
+                (now - lastScreenTurnedOnUptimeMs).coerceAtLeast(0L)
+            } else {
+                SWIPE_WAKE_FAST_COMMIT_SYNC_DELAY_MS
+            }
+        val syncDelayMs =
+            (SWIPE_WAKE_FAST_COMMIT_SYNC_DELAY_MS - sinceScreenOnMs).coerceIn(
+                0L,
+                SWIPE_WAKE_FAST_COMMIT_SYNC_DELAY_MS,
+            )
+
+        if (canDismiss) {
+            Log.i(
+                TAG,
+                "Executing BB10 swipe-wake fast-commit unlock (startLift=$startLift, delay=$syncDelayMs)",
+            )
+            applyCurtainLift(startLift, DEFAULT_FINGER_X_FRACTION, canDismiss = true)
+            updateLockscreenVisibilityAndState()
+            animateUnsecuredCurtainCommit(
+                fromLift = startLift,
+                fromFingerX = DEFAULT_FINGER_X_FRACTION,
+                startDelayMs = syncDelayMs,
+            )
+        } else {
+            Log.i(
+                TAG,
+                "Executing BB10 swipe-wake fast-commit to Primary Bouncer (startLift=$startLift)",
+            )
+            commitSecureCurtainToBouncer(
+                fromLift = max(startLift, 0.08f),
+                fromFingerX = DEFAULT_FINGER_X_FRACTION,
+            )
+        }
+        return true
     }
 
     /**
@@ -641,6 +802,7 @@ constructor(
         isTouchDraggingCurtain = false
         isCurrentCurtainFromSwipeWake = false
         isCurtainSettling = true
+        isPlayingSwipeWakePeekHint = true
         val canDismiss = canDismissWithoutBouncerNow()
         canDismissForCurrentGesture = canDismiss
 
@@ -689,6 +851,7 @@ constructor(
                             if (curtainAnimator === animation) {
                                 curtainAnimator = null
                             }
+                            isPlayingSwipeWakePeekHint = false
                             if (!cancelled) {
                                 val canDismissEnd = canDismissWithoutBouncerNow()
                                 applyCurtainLift(0f, DEFAULT_FINGER_X_FRACTION, canDismissEnd)
@@ -787,6 +950,7 @@ constructor(
     fun onShadeWindowTouchDown(ev: MotionEvent) {
         if (isTouchKeyboardEvent(ev)) return
         if (isForeignDeviceDuringActiveGesture(ev, activeTouchMode)) return
+        clearSwipeWakeDim()
         activeTouchMode = TouchMode.NONE
         directTouchMode = TouchMode.NONE
         activeTouchDeviceId = -1
@@ -794,6 +958,8 @@ constructor(
         if (isTouchDraggingCurtain) {
             isTouchDraggingCurtain = false
             isCurrentCurtainFromSwipeWake = false
+            swipeWakePeakLiftFraction = 0f
+            lastCurtainRawLiftFraction = 0f
             recycleVelocityTracker()
             cancelCurtainAnimatorAndReset(notifyDismissZero = canDismissForCurrentGesture)
         }
@@ -846,9 +1012,9 @@ constructor(
         if (qsExpansionFraction > 0.01f) {
             return false
         }
-        // Leave top status bar strip unintercepted so QuickSettingsController can pull down BB10
-        // QS, except when adopting a live screen-off bottom-edge swipe wake.
-        if (!swipeWakeAdoptable && ev.y <= getTopQsStripHeightPx()) {
+        // Always leave top status bar strip unintercepted so QuickSettingsController can pull
+        // down BB10 QS and swipe-wake adoption can never hijack top-edge touches.
+        if (ev.y <= getTopQsStripHeightPx()) {
             return false
         }
         return containerView != null
@@ -872,7 +1038,7 @@ constructor(
                     !isLockscreenActiveNow ||
                         isUnlockCompleting ||
                         qsExpansionFraction > 0.01f ||
-                        (!swipeWakeAdoptable && ev.y <= getTopQsStripHeightPx())
+                        ev.y <= getTopQsStripHeightPx()
                 ) {
                     activeTouchMode = TouchMode.NONE
                     activeTouchDeviceId = -1
@@ -1089,6 +1255,8 @@ constructor(
         pw.println("  isPendingSwipeWakeActiveNow=${isPendingSwipeWakeActiveNow()}")
         pw.println("  isSwipeWakeTouchAdoptableNow=${isSwipeWakeTouchAdoptableNow()}")
         pw.println("  isCurrentCurtainFromSwipeWake=$isCurrentCurtainFromSwipeWake")
+        pw.println("  pendingSwipeWakeFastCommit=$pendingSwipeWakeFastCommit")
+        pw.println("  swipeWakePeakLiftFraction=$swipeWakePeakLiftFraction")
         pw.println("  swipeWakePeekCheckScheduled=$swipeWakePeekCheckScheduled")
     }
 
@@ -1111,7 +1279,7 @@ constructor(
                     !isLockscreenActiveNow ||
                         isUnlockCompleting ||
                         qsExpansionFraction > 0.01f ||
-                        (!swipeWakeAdoptable && ev.y <= getTopQsStripHeightPx())
+                        ev.y <= getTopQsStripHeightPx()
                 ) {
                     directTouchMode = TouchMode.NONE
                     activeTouchDeviceId = -1
@@ -1372,12 +1540,16 @@ constructor(
     ) {
         pokeUserActivity(force = true)
         isCurrentCurtainFromSwipeWake = fromSwipeWake
+        swipeWakePeakLiftFraction = 0f
+        lastCurtainRawLiftFraction = 0f
+        clearSwipeWakeDim()
         clearPendingSwipeWake()
         mainHandler.removeCallbacks(bouncerRetryRunnable)
         bouncerVerifyAttempt = 0
         bouncerShownForCurrentRequest = false
         curtainAnimator?.cancel()
         curtainAnimator = null
+        isPlayingSwipeWakePeekHint = false
         isCurtainSettling = false
         isTouchDraggingCurtain = true
 
@@ -1453,7 +1625,30 @@ constructor(
                 (curtainDownY * 0.92f).coerceIn(0.28f * h, 0.88f * h)
             }
         val rawLift = ((curtainDownY - py) / denom).coerceIn(0f, 1f)
-        val lift = if (isRelease) max(currentLiftFraction, rawLift) else rawLift
+        lastCurtainRawLiftFraction = rawLift
+        val preserveUpwardOnRelease =
+            isRelease && !(isCurrentCurtainFromSwipeWake && rawLift < currentLiftFraction)
+        val lift = if (preserveUpwardOnRelease) max(currentLiftFraction, rawLift) else rawLift
+
+        if (isCurrentCurtainFromSwipeWake) {
+            if (!isRelease && rawLift > swipeWakePeakLiftFraction) {
+                swipeWakePeakLiftFraction = rawLift
+            }
+            val dimFrac =
+                if (
+                    swipeWakePeakLiftFraction >= SWIPE_WAKE_DIM_ARM_PEAK_FRACTION &&
+                        rawLift < SWIPE_WAKE_DIM_START_FRACTION
+                ) {
+                    val span =
+                        (SWIPE_WAKE_DIM_START_FRACTION - SWIPE_WAKE_RESLEEP_MAX_LIFT_FRACTION)
+                            .coerceAtLeast(0.01f)
+                    (((SWIPE_WAKE_DIM_START_FRACTION - rawLift) / span).coerceIn(0f, 1f)) *
+                        SWIPE_WAKE_DIM_MAX_ALPHA_FRACTION
+                } else {
+                    0f
+                }
+            containerView?.setSwipeWakeDimFraction(dimFrac)
+        }
 
         applyCurtainLift(lift, fx, canDismissForCurrentGesture)
         if (canDismissForCurrentGesture && (!isRelease || lift > 0f)) {
@@ -1466,8 +1661,12 @@ constructor(
 
     private fun onCurtainTouchUp(ev: MotionEvent, addMovement: Boolean) {
         val fromSwipeWake = isCurrentCurtainFromSwipeWake
-        isCurrentCurtainFromSwipeWake = false
+        val peakLift = swipeWakePeakLiftFraction
         if (!isTouchDraggingCurtain) {
+            isCurrentCurtainFromSwipeWake = false
+            swipeWakePeakLiftFraction = 0f
+            lastCurtainRawLiftFraction = 0f
+            clearSwipeWakeDim()
             activeCurtainPointerId = MotionEvent.INVALID_POINTER_ID
             recycleVelocityTracker()
             return
@@ -1477,6 +1676,8 @@ constructor(
             velocityTracker?.addMovement(ev)
         }
         updateCurtainProgressFromEvent(ev, isRelease = true)
+        isCurrentCurtainFromSwipeWake = false
+        swipeWakePeakLiftFraction = 0f
         velocityTracker?.computeCurrentVelocity(1000)
         val vy =
             if (activeCurtainPointerId != MotionEvent.INVALID_POINTER_ID) {
@@ -1489,8 +1690,38 @@ constructor(
 
         isTouchDraggingCurtain = false
         val lift = currentLiftFraction
+        val rawLift = lastCurtainRawLiftFraction
+        lastCurtainRawLiftFraction = 0f
         val releaseFingerX = currentFingerXFraction
         val isUpwardFling = vy < -minFlingVelocityPxPerSec
+
+        val shouldReSleep =
+            fromSwipeWake &&
+                peakLift >= SWIPE_WAKE_RESLEEP_MIN_PEAK_FRACTION &&
+                rawLift <= SWIPE_WAKE_RESLEEP_MAX_LIFT_FRACTION &&
+                (lift <= SWIPE_WAKE_RESLEEP_MAX_LIFT_FRACTION || (vy > 0f && lift <= 0.08f)) &&
+                !isUpwardFling &&
+                vy >= -minFlingVelocityPxPerSec * 0.25f &&
+                !isBouncerShowingNow() &&
+                powerManager.isInteractive &&
+                isLockscreenActiveNow
+        if (shouldReSleep) {
+            Log.i(
+                TAG,
+                "BB10 swipe-wake curtain pushed back to bottom (peak=$peakLift, rawLift=$rawLift, lift=$lift, vy=$vy) -> goToSleep",
+            )
+            applyCurtainLift(0f, DEFAULT_FINGER_X_FRACTION, canDismissWithoutBouncerNow())
+            if (canDismissForCurrentGesture) {
+                keyguardStateController.notifyKeyguardDismissAmountChanged(0f, false)
+            }
+            containerView?.setSwipeWakeDimFraction(1f)
+            mainHandler.removeCallbacks(clearReSleepDimSafetyRunnable)
+            mainHandler.postDelayed(clearReSleepDimSafetyRunnable, RESLEEP_DIM_SAFETY_CLEAR_MS)
+            runCatching { powerManager.goToSleep(SystemClock.uptimeMillis()) }
+            return
+        }
+
+        clearSwipeWakeDim()
 
         if (canDismissForCurrentGesture) {
             val commitThreshold =
@@ -1547,6 +1778,9 @@ constructor(
         val wasDragging = isTouchDraggingCurtain
         isTouchDraggingCurtain = false
         isCurrentCurtainFromSwipeWake = false
+        swipeWakePeakLiftFraction = 0f
+        lastCurtainRawLiftFraction = 0f
+        clearSwipeWakeDim()
         activeCurtainPointerId = MotionEvent.INVALID_POINTER_ID
         recycleVelocityTracker()
         if (wasDragging) {
@@ -1558,7 +1792,11 @@ constructor(
         }
     }
 
-    private fun animateUnsecuredCurtainCommit(fromLift: Float, fromFingerX: Float) {
+    private fun animateUnsecuredCurtainCommit(
+        fromLift: Float,
+        fromFingerX: Float,
+        startDelayMs: Long = 0L,
+    ) {
         curtainAnimator?.cancel()
         val clampedStart = fromLift.coerceIn(0f, 1f)
         if (clampedStart >= 0.995f) {
@@ -1570,6 +1808,9 @@ constructor(
         isCurtainSettling = true
         curtainAnimator =
             ValueAnimator.ofFloat(0f, 1f).apply {
+                if (startDelayMs > 0L) {
+                    startDelay = startDelayMs
+                }
                 duration = CURTAIN_COMMIT_DURATION_MS
                 interpolator = DecelerateInterpolator()
                 addUpdateListener { anim ->
@@ -1606,6 +1847,13 @@ constructor(
     }
 
     private fun completeUnsecuredUnlock() {
+        if (!canDismissWithoutBouncerNow()) {
+            commitSecureCurtainToBouncer(
+                fromLift = max(currentLiftFraction, 0.08f),
+                fromFingerX = DEFAULT_FINGER_X_FRACTION,
+            )
+            return
+        }
         applyCurtainLift(1.0f, DEFAULT_FINGER_X_FRACTION, canDismiss = true)
         isUnlockCompleting = true
         keyguardStateController.notifyKeyguardDismissAmountChanged(1.0f, false)
@@ -1742,6 +1990,9 @@ constructor(
         val hadActiveDismiss = isTouchDraggingCurtain || isCurtainSettling || currentLiftFraction > 0f
         isTouchDraggingCurtain = false
         isCurrentCurtainFromSwipeWake = false
+        swipeWakePeakLiftFraction = 0f
+        lastCurtainRawLiftFraction = 0f
+        clearSwipeWakeDim()
         recycleVelocityTracker()
         cancelCurtainAnimatorAndReset(
             notifyDismissZero = hadActiveDismiss && canDismissForCurrentGesture
@@ -1751,6 +2002,7 @@ constructor(
     private fun cancelCurtainAnimatorAndReset(notifyDismissZero: Boolean) {
         curtainAnimator?.cancel()
         curtainAnimator = null
+        isPlayingSwipeWakePeekHint = false
         isCurtainSettling = false
         applyCurtainLift(0f, DEFAULT_FINGER_X_FRACTION, canDismissWithoutBouncerNow())
         if (notifyDismissZero && keyguardStateController.isShowing) {
@@ -1984,16 +2236,23 @@ constructor(
         private const val SWIPE_WAKE_SECURE_COMMIT_FRACTION = 0.34f
         private const val SWIPE_WAKE_UNSECURED_COMMIT_FRACTION = 0.38f
         private const val SWIPE_WAKE_FLING_MIN_FRACTION = 0.20f
+        private const val SWIPE_WAKE_DIM_ARM_PEAK_FRACTION = 0.08f
+        private const val SWIPE_WAKE_DIM_START_FRACTION = 0.16f
+        private const val SWIPE_WAKE_DIM_MAX_ALPHA_FRACTION = 0.78f
+        private const val SWIPE_WAKE_RESLEEP_MIN_PEAK_FRACTION = 0.10f
+        private const val SWIPE_WAKE_RESLEEP_MAX_LIFT_FRACTION = 0.045f
+        private const val RESLEEP_DIM_SAFETY_CLEAR_MS = 600L
 
         private const val CURTAIN_COMMIT_DURATION_MS = 210L
         private const val CURTAIN_RESET_DURATION_MS = 220L
         private const val SECURE_BOUNCER_SETTLE_MS = 160L
         private const val KEYBOARD_UNLOCK_DURATION_MS = 250L
         private const val SWIPE_WAKE_TOUCH_HANDOFF_GRACE_MS = 230L
-        private const val SWIPE_WAKE_ADOPT_WINDOW_MS = 1400L
+        private const val SWIPE_WAKE_ADOPT_WINDOW_MS = 900L
         private const val SWIPE_WAKE_PEEK_HINT_DURATION_MS = 340L
         private const val SWIPE_WAKE_PEEK_HINT_MAX_FRACTION = 0.18f
         private const val SWIPE_WAKE_BACKLIGHT_SYNC_DELAY_MS = 140L
+        private const val SWIPE_WAKE_FAST_COMMIT_SYNC_DELAY_MS = 80L
         private const val SWIPE_WAKE_PENDING_TTL_MS = 1800L
 
         private const val UNLOCK_FALLBACK_DELAY_MS = 400L

@@ -322,12 +322,17 @@ public class CentralSurfacesCommandQueueCallbacks implements CommandQueue.Callba
             Log.d(CentralSurfaces.TAG, "handleNavigationKey: " + key);
         }
         if (key.getKeyCode() == KeyEvent.KEYCODE_SYSTEM_NAVIGATION_UP
-                && key.getScanCode() == BB10Constants.SCAN_CODE_BB10_SWIPE_WAKE) {
+                && (key.getScanCode() == BB10Constants.SCAN_CODE_BB10_SWIPE_WAKE
+                        || key.getScanCode() == BB10Constants.SCAN_CODE_BB10_SWIPE_COMMIT)) {
             if (key.getAction() == KeyEvent.ACTION_DOWN) {
                 BB10LockscreenViewController bb10Ls =
                         BB10LockscreenViewController.getInstanceOrNull();
                 if (bb10Ls != null) {
-                    bb10Ls.onScreenOffSwipeWakeRequested();
+                    if (key.getScanCode() == BB10Constants.SCAN_CODE_BB10_SWIPE_COMMIT) {
+                        bb10Ls.onScreenOffSwipeFastCommitRequested();
+                    } else {
+                        bb10Ls.onScreenOffSwipeWakeRequested();
+                    }
                 }
             }
             return;

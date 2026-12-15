@@ -26,6 +26,12 @@ object BB10Constants {
     /** Dedicated Linux/evdev scan code reported by {@code touch_display} on screen-off swipe up. */
     const val SCAN_CODE_BB10_SWIPE_WAKE = 297
 
+    /**
+     * Dedicated Linux/evdev scan code reported by {@code touch_display} when a fast early-lift
+     * screen-off swipe trajectory satisfies BB10 one-swipe unlock/bouncer commit criteria.
+     */
+    const val SCAN_CODE_BB10_SWIPE_COMMIT = 298
+
     /** Package name of the BB10 home launcher. */
     const val BB10_LAUNCHER_PACKAGE = "org.p26.bb10launcher"
 
