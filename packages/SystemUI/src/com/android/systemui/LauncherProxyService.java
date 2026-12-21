@@ -166,6 +166,7 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
     static final String ACTION_QUICKSTEP = "android.intent.action.QUICKSTEP_SERVICE";
 
     public static final String TAG_OPS = "LauncherProxyService";
+    public static final String EXTRA_BB10_HUB_CARD_LEFT_EDGE_V1 = "bb10_hub_card_left_edge_v1";
     private static final long BACKOFF_MILLIS = 1000;
     private static final long DEFERRED_CALLBACK_MILLIS = 5000;
     // Max backoff caps at 5 mins
@@ -547,6 +548,21 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
                             BB10PeekStatusBarController.Source.LAUNCHER_PROXY));
         }
 
+        @Override
+        public void setBB10HubCardLeftEdgeClaimed(boolean claimed) {
+            verifyCallerAndClearCallingIdentityPostMain("setBB10HubCardLeftEdgeClaimed", () -> {
+                if (mBB10UiModeRepository != null) {
+                    final boolean effectiveClaimed = claimed
+                            && mLauncherProxy != null
+                            && mQuickStepIntent != null
+                            && BB10Constants.BB10_LAUNCHER_PACKAGE.equals(
+                                    mQuickStepIntent.getPackage());
+                    mBB10UiModeRepository.setHubCardLeftEdgeClaimed(
+                            effectiveClaimed, "LauncherProxy");
+                }
+            });
+        }
+
         private boolean verifyCaller(String reason) {
             final int callerId = Binder.getCallingUserHandle().getIdentifier();
             if (callerId != mCurrentBoundedUserId || mLauncherProxy == null) {
@@ -678,6 +694,7 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
             // reject verifyCaller("onBB10PeekStateChanged").
             mCurrentBoundedUserId = mUserTracker.getUserId();
             mLauncherProxy = ILauncherProxy.Stub.asInterface(service);
+            resetBB10HubCardLeftEdgeClaimed("onServiceConnected");
 
             Bundle params = new Bundle();
             addInterface(mSysUiProxy, params);
@@ -685,12 +702,14 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
             addInterface(mUnfoldTransitionProgressForwarder.orElse(null), params);
             // Add all the interfaces exposed by the shell
             mShellInterface.createExternalInterfaces(params);
+            params.putBoolean(EXTRA_BB10_HUB_CARD_LEFT_EDGE_V1, true);
 
             try {
                 Log.d(TAG_OPS, "LauncherProxyService connected, initializing launcher proxy");
                 mLauncherProxy.onInitialize(params);
             } catch (RemoteException e) {
                 mCurrentBoundedUserId = -1;
+                resetBB10HubCardLeftEdgeClaimed("onInitializeFailed");
                 Log.e(TAG_OPS, "Failed to call onInitialize()", e);
             }
             dispatchNavButtonBounds();
@@ -705,6 +724,7 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
         public void onNullBinding(ComponentName name) {
             Log.w(TAG_OPS, "Null binding of '" + name + "', try reconnecting");
             mCurrentBoundedUserId = -1;
+            resetBB10HubCardLeftEdgeClaimed("onNullBinding");
             retryConnectionWithBackoff();
         }
 
@@ -712,6 +732,7 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
         public void onBindingDied(ComponentName name) {
             Log.w(TAG_OPS, "Binding died of '" + name + "', try reconnecting");
             mCurrentBoundedUserId = -1;
+            resetBB10HubCardLeftEdgeClaimed("onBindingDied");
             retryConnectionWithBackoff();
         }
 
@@ -720,6 +741,7 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
             Log.w(TAG_OPS, "Service disconnected");
             // Do nothing
             mCurrentBoundedUserId = -1;
+            resetBB10HubCardLeftEdgeClaimed("onServiceDisconnected");
         }
     };
 
@@ -1027,6 +1049,9 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
                     bouncerShowing,
                     isDozing);
         }
+        if ((keyguardShowing && !keyguardOccluded) || bouncerShowing || isDozing) {
+            resetBB10HubCardLeftEdgeClaimed("keyguardOrDozing");
+        }
         mDefaultDisplaySysUIState.setFlag(SYSUI_STATE_STATUS_BAR_KEYGUARD_SHOWING,
                         keyguardShowing && !keyguardOccluded)
                 .setFlag(SYSUI_STATE_STATUS_BAR_KEYGUARD_SHOWING_OCCLUDED,
@@ -1077,6 +1102,7 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
     }
 
     public void cleanupAfterDeath() {
+        resetBB10HubCardLeftEdgeClaimed("cleanupAfterDeath");
         mIsPrevServiceCleanedUp = true;
         startConnectionToCurrentUser();
     }
@@ -1192,6 +1218,7 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
         Log.d(TAG_OPS, "disconnectFromLauncherService bound?: " + mBound +
                 " currentProxy: " + mLauncherProxy + " disconnectReason: " + disconnectReason,
                 new Throwable());
+        resetBB10HubCardLeftEdgeClaimed("disconnect:" + disconnectReason);
         if (mBound) {
             // Always unbind the service (ie. if called through onNullBinding or onBindingDied)
             mContext.unbindService(mLauncherServiceConnection);
@@ -1462,6 +1489,9 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
     }
 
     private void onBB10UiModeChangedOnMain() {
+        if (mBB10UiModeRepository == null || !mBB10UiModeRepository.isEnabledNow()) {
+            resetBB10HubCardLeftEdgeClaimed("onBB10UiModeChangedDisabled");
+        }
         Intent resolved = resolveQuickStepIntent();
         if (!Objects.equals(resolved.getPackage(), mQuickStepIntent.getPackage())) {
             Log.i(TAG_OPS, "BB10 UI mode switched; routing QuickStep from "
@@ -1488,6 +1518,12 @@ public class LauncherProxyService implements CallbackController<LauncherProxyLis
                 : MATCH_SYSTEM_ONLY;
         mIsEnabled = mContext.getPackageManager().resolveServiceAsUser(mQuickStepIntent,
                 flags, currentUser) != null;
+    }
+
+    private void resetBB10HubCardLeftEdgeClaimed(String reason) {
+        if (mBB10UiModeRepository != null) {
+            mBB10UiModeRepository.setHubCardLeftEdgeClaimed(false, reason);
+        }
     }
 
     @Override

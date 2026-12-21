@@ -218,5 +218,12 @@ interface ISystemUiProxy {
     oneway void onBB10PeekStateChanged(boolean showBatteryPercent, boolean showBlackDateHeader,
             boolean lingerOnCancel, boolean immediateClear) = 64;
 
-    // Next id = 65
+    /**
+     * Updates whether an active BB10 Hub Card session currently claims the left screen edge for
+     * live right-drag return to Hub (yielding left-edge back in EdgeBackGestureHandler while
+     * keeping right-edge back, IME dismiss, and trackpad gestures untouched).
+     */
+    oneway void setBB10HubCardLeftEdgeClaimed(boolean claimed) = 65;
+
+    // Next id = 66
 }

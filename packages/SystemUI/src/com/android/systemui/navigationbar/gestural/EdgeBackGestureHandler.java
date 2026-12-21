@@ -81,6 +81,7 @@ import androidx.annotation.DimenRes;
 import com.android.internal.config.sysui.SystemUiDeviceConfigFlags;
 import com.android.internal.policy.GestureNavigationSettingsObserver;
 import com.android.systemui.LauncherProxyService;
+import com.android.systemui.bb10.BB10UiModeRepository;
 import com.android.systemui.contextualeducation.GestureType;
 import com.android.systemui.dagger.qualifiers.Background;
 import com.android.systemui.model.SysUiState;
@@ -146,6 +147,23 @@ public class EdgeBackGestureHandler {
 
     public static final boolean DEBUG_MISSING_GESTURE = false;
     public static final String DEBUG_MISSING_GESTURE_TAG = "NoBackGesture";
+
+    private static final long BB10_HUB_CARD_LEFT_EDGE_YIELD_BLOCK_MASK =
+            QuickStepContract.SYSUI_STATE_IME_VISIBLE
+                    | QuickStepContract.SYSUI_STATE_BUBBLES_EXPANDED
+                    | QuickStepContract.SYSUI_STATE_BUBBLES_MANAGE_MENU_EXPANDED
+                    | QuickStepContract.SYSUI_STATE_DIALOG_SHOWING
+                    | QuickStepContract.SYSUI_STATE_VOICE_INTERACTION_WINDOW_SHOWING
+                    | QuickStepContract.SYSUI_STATE_SHORTCUT_HELPER_SHOWING
+                    | QuickStepContract.SYSUI_STATE_NOTIFICATION_PANEL_EXPANDED
+                    | QuickStepContract.SYSUI_STATE_QUICK_SETTINGS_EXPANDED
+                    | QuickStepContract.SYSUI_STATE_STATUS_BAR_KEYGUARD_SHOWING
+                    | QuickStepContract.SYSUI_STATE_STATUS_BAR_KEYGUARD_SHOWING_OCCLUDED
+                    | QuickStepContract.SYSUI_STATE_BOUNCER_SHOWING
+                    | QuickStepContract.SYSUI_STATE_SCREEN_PINNING
+                    | QuickStepContract.SYSUI_STATE_HOME_DISABLED
+                    | QuickStepContract.SYSUI_STATE_OVERVIEW_DISABLED
+                    | QuickStepContract.SYSUI_STATE_DEVICE_DOZING;
 
     private ISystemGestureExclusionListener mGestureExclusionListener =
             new ISystemGestureExclusionListener.Stub() {
@@ -321,6 +339,7 @@ public class EdgeBackGestureHandler {
 
     private final GestureNavigationSettingsObserver mGestureNavigationSettingsObserver;
     private final TopUiController mTopUiController;
+    private final BB10UiModeRepository mBB10UiModeRepository;
 
     private final NavigationEdgeBackPlugin.BackCallback mBackCallback =
             new NavigationEdgeBackPlugin.BackCallback() {
@@ -486,7 +505,8 @@ public class EdgeBackGestureHandler {
             JavaAdapter javaAdapter,
             DisplayManager displayManager,
             DisplayBackGestureHandlerImpl.Factory displayBackGestureHandlerFactory,
-            DesktopState desktopState) {
+            DesktopState desktopState,
+            BB10UiModeRepository bb10UiModeRepository) {
         mContext = context;
         mMainDisplayId = context.getDisplayId();
         mUiThreadContext = uiThreadContext;
@@ -557,6 +577,7 @@ public class EdgeBackGestureHandler {
 
         updateCurrentUserResources();
         mTopUiController = topUiController;
+        mBB10UiModeRepository = bb10UiModeRepository;
     }
 
     public void setStateChangeCallback(Runnable callback) {
@@ -1184,7 +1205,14 @@ public class EdgeBackGestureHandler {
                 mAllowGesture = isBackAllowedCommon && trackpadGesturesEnabled
                         && displayBackGestureHandler.isValidTrackpadBackGesture();
             } else {
-                mAllowGesture = isBackAllowedCommon && !mUsingThreeButtonNav && isWithinInsets
+                final boolean yieldLeftEdgeToBB10HubCard = mIsOnLeftEdge
+                        && ev.getDisplayId() == Display.DEFAULT_DISPLAY
+                        && mBB10UiModeRepository != null
+                        && mBB10UiModeRepository.isEnabledNow()
+                        && mBB10UiModeRepository.isHubCardLeftEdgeClaimed()
+                        && (mSysUiFlags & BB10_HUB_CARD_LEFT_EDGE_YIELD_BLOCK_MASK) == 0L;
+                mAllowGesture = !yieldLeftEdgeToBB10HubCard && isBackAllowedCommon
+                        && !mUsingThreeButtonNav && isWithinInsets
                         && isWithinTouchRegion(ev) && !isButtonPressFromTrackpadOrMouse(ev);
             }
             if (mAllowGesture) {
@@ -1425,6 +1453,9 @@ public class EdgeBackGestureHandler {
         pw.println("  mTrackpadsConnected=" + mTrackpadsConnected.stream().map(
                 String::valueOf).collect(joining()));
         pw.println("  mUsingThreeButtonNav=" + mUsingThreeButtonNav);
+        pw.println("  bb10HubCardLeftEdgeClaimed="
+                + (mBB10UiModeRepository != null
+                        && mBB10UiModeRepository.isHubCardLeftEdgeClaimed()));
         pw.println("  mDisplayBackGestureHandlers:");
         for (Map.Entry<Integer, DisplayBackGestureHandler> displayBackGestureHandlers :
                 mDisplayBackGestureHandlers.entrySet()) {

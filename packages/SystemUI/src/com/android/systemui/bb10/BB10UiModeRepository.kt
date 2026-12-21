@@ -23,6 +23,7 @@ import com.android.systemui.settings.UserTracker
 import java.io.PrintWriter
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,6 +60,18 @@ constructor(
     val isEnabledNow: Boolean
         get() = _isBB10UiEnabled.value
 
+    private val _hubCardLeftEdgeClaimed = MutableStateFlow(false)
+    val hubCardLeftEdgeClaimed: StateFlow<Boolean> = _hubCardLeftEdgeClaimed.asStateFlow()
+
+    /**
+     * Lock-free snapshot read by `EdgeBackGestureHandler` on `@BackPanelUiThread`.
+     * Automatically false whenever BB10 UI Mode is disabled.
+     */
+    val isHubCardLeftEdgeClaimed: Boolean
+        get() = _isBB10UiEnabled.value && _hubCardLeftEdgeClaimed.value
+
+    private val leftEdgeClaimGen = AtomicLong(0L)
+
     private val listeners = CopyOnWriteArraySet<Listener>()
 
     private var started = false
@@ -94,6 +107,7 @@ constructor(
     private val userTrackerCallback =
         object : UserTracker.Callback {
             override fun onUserChanged(newUser: Int, userContext: Context) {
+                setHubCardLeftEdgeClaimed(false, "onUserChanged")
                 resetRoleRequestQueue()
                 reconcileForUser(UserHandle.of(newUser))
             }
@@ -148,10 +162,41 @@ constructor(
         listeners.remove(listener)
     }
 
+    /**
+     * Updates whether an active BB10 Hub-launched Card session currently claims the left screen
+     * edge on `Display.DEFAULT_DISPLAY`.
+     *
+     * Thread-safe & race-free: clearing (`claimed = false`) takes effect immediately with zero
+     * handler latency and invalidates any earlier queued `claimed = true` post; claiming
+     * (`claimed = true`) marshals onto [mainHandler] and only activates if [isEnabledNow] is true.
+     */
+    @JvmOverloads
+    fun setHubCardLeftEdgeClaimed(claimed: Boolean, reason: String = "ipc") {
+        val gen = leftEdgeClaimGen.incrementAndGet()
+        if (!claimed) {
+            if (_hubCardLeftEdgeClaimed.value) {
+                Log.d(TAG, "Clearing hubCardLeftEdgeClaimed (reason=$reason)")
+            }
+            _hubCardLeftEdgeClaimed.value = false
+            return
+        }
+        runOnMain {
+            if (leftEdgeClaimGen.get() != gen) {
+                return@runOnMain
+            }
+            val effective = _isBB10UiEnabled.value
+            if (_hubCardLeftEdgeClaimed.value != effective) {
+                Log.d(TAG, "Updating hubCardLeftEdgeClaimed=$effective (reason=$reason)")
+                _hubCardLeftEdgeClaimed.value = effective
+            }
+        }
+    }
+
     override fun dump(pw: PrintWriter, args: Array<out String>) {
         pw.println("BB10UiModeRepository:")
         pw.println("  started=$started")
         pw.println("  isBB10UiEnabled=${_isBB10UiEnabled.value}")
+        pw.println("  isHubCardLeftEdgeClaimed=$isHubCardLeftEdgeClaimed")
         pw.println("  activeRoleRequestTarget=$activeRoleRequestTarget")
         pw.println("  queuedRoleTarget=$queuedRoleTarget")
         pw.println("  currentUserId=${userTracker.userId}")
@@ -185,6 +230,9 @@ constructor(
                 false
             }
 
+        if (!effectiveEnabled) {
+            setHubCardLeftEdgeClaimed(false, "reconcileDisabled")
+        }
         updateEnabledState(effectiveEnabled)
     }
 
@@ -353,6 +401,9 @@ constructor(
     }
 
     private fun updateEnabledState(enabled: Boolean) {
+        if (!enabled) {
+            setHubCardLeftEdgeClaimed(false, "modeDisabled")
+        }
         if (_isBB10UiEnabled.value == enabled) {
             return
         }
