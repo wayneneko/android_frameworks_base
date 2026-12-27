@@ -34,13 +34,21 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onLayoutRectChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.android.internal.policy.SystemBarUtils
 import com.android.systemui.bb10.BB10PeekStatusBarState
 import com.android.systemui.bb10.BB10StatusBarTintOverride
 import com.android.systemui.common.ui.compose.load
@@ -88,6 +96,32 @@ fun BB10StatusBarBattery(
     val level = (viewModel.level ?: 0).coerceIn(0, 100)
     val isCharging = viewModel.isCharging
     val a11yDescription = viewModel.contentDescription.load() ?: "$level%"
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+
+    // Cap percentage font size against status bar height (matching BB10 center clock cap in
+    // Clock.java) so extreme font_scale settings (e.g. 2.0x) cannot overflow vertically.
+    val percentFontSize =
+        remember(configuration, density) {
+            with(density) {
+                val desiredPx = 13.sp.toPx()
+                val barHeightPx = SystemBarUtils.getStatusBarHeight(context)
+                val maxPx = if (barHeightPx > 0) barHeightPx * 0.68f else desiredPx
+                if (desiredPx <= maxPx) 13.sp else maxPx.toSp()
+            }
+        }
+
+    // Compose AnimatedContentMeasurePolicy resolves contentAlignment with LayoutDirection.Ltr
+    // and places with non-mirrored place(), so mirror explicitly under RTL to keep the battery
+    // icon and percentage pinned to the physical start edge during the 90ms crossfade.
+    val swapAlignment =
+        if (layoutDirection == LayoutDirection.Rtl) {
+            Alignment.CenterEnd
+        } else {
+            Alignment.CenterStart
+        }
 
     Box(
         contentAlignment = Alignment.CenterStart,
@@ -104,9 +138,11 @@ fun BB10StatusBarBattery(
     ) {
         AnimatedContent(
             targetState = peekState.showBatteryPercent,
+            contentAlignment = swapAlignment,
             transitionSpec = {
-                fadeIn(animationSpec = tween(durationMillis = 110)) togetherWith
-                    fadeOut(animationSpec = tween(durationMillis = 90))
+                (fadeIn(animationSpec = tween(durationMillis = 110)) togetherWith
+                        fadeOut(animationSpec = tween(durationMillis = 90)))
+                    .using(sizeTransform = null)
             },
             label = "BB10BatteryPercentSwap",
         ) { showPercent ->
@@ -116,13 +152,14 @@ fun BB10StatusBarBattery(
                     color = textColor,
                     maxLines = 1,
                     softWrap = false,
+                    overflow = TextOverflow.Visible,
                     style =
                         TextStyle(
-                            fontSize = 13.sp,
-                            lineHeight = 14.sp,
+                            fontSize = percentFontSize,
                             fontWeight = FontWeight.Normal,
                             fontFamily = FontFamily.SansSerif,
                             fontFeatureSettings = "tnum",
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
                         ),
                 )
             } else {

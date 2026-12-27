@@ -894,6 +894,8 @@ private fun addBB10BatteryComposable(
     val batterySlot = phoneStatusBarView.requireViewById<ViewGroup>(R.id.bb10_battery_slot)
     val bb10BatteryComposeView =
         ComposeView(phoneStatusBarView.context).apply {
+            clipChildren = false
+            clipToPadding = false
             layoutParams =
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
